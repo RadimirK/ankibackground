@@ -2,9 +2,11 @@ package com.ankibackground.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,9 +22,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FileOpen
@@ -56,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -127,53 +131,45 @@ fun LibraryScreen(
             )
         }
     ) { padding ->
-        LazyColumn(
+        // Keep the few library sections composed as they move in and out of the viewport.
+        Column(
             modifier = Modifier
                 .padding(padding)
-                .fillMaxSize(),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 32.dp),
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            item(key = "library-heading") {
-                Text(
-                    "Library",
-                    modifier = Modifier
-                        .widthIn(max = 600.dp)
-                        .fillMaxWidth()
-                        .semantics { heading() },
-                    style = MaterialTheme.typography.displaySmall
+            Text(
+                "Library",
+                modifier = Modifier
+                    .widthIn(max = 600.dp)
+                    .fillMaxWidth()
+                    .semantics { heading() },
+                style = MaterialTheme.typography.displaySmall
+            )
+            if (hasDeck) {
+                DeckCard(
+                    libraryState = library,
+                    decks = decks,
+                    canSwitch = canSwitch,
+                    onSelectDeck = { viewModel.selectDeck(it) },
+                    onStartSession = onStartSession,
+                    onOpenSessionResult = onOpenSessionResult
                 )
             }
-            if (hasDeck) {
-                item(key = "active-deck") {
-                    DeckCard(
-                        library = library.value,
-                        decks = decks,
-                        canSwitch = canSwitch,
-                        onSelectDeck = { viewModel.selectDeck(it) },
-                        onStartSession = onStartSession,
-                        onOpenSessionResult = onOpenSessionResult
-                    )
-                }
-                if (showPreparation) {
-                    item(key = "offline-audio") {
-                        AudioPreparationCard(
-                            modifier = Modifier.animateItem(
-                                fadeInSpec = tween(160),
-                                placementSpec = null,
-                                fadeOutSpec = tween(120)
-                            ),
-                            library = library,
-                            prep = prepProgress,
-                            viewModel = viewModel
-                        )
-                    }
+            val showOfflineAudio = hasDeck && showPreparation
+            AnimatedVisibility(
+                visible = showOfflineAudio,
+                enter = fadeIn(tween(160)),
+                exit = ExitTransition.None
+            ) {
+                if (showOfflineAudio) {
+                    AudioPreparationCard(library, prepProgress, viewModel)
                 }
             }
-            item(key = "deck-import") {
-                ImportCard(library, importProgress, preparing, onPick = { picker.launch(arrayOf("*/*")) })
-            }
+            ImportCard(library, importProgress, preparing, onPick = { picker.launch(arrayOf("*/*")) })
         }
     }
 }
@@ -216,15 +212,49 @@ private fun DeckMenu(
     }
 }
 
+private data class DeckCardUi(
+    val deckId: Long?,
+    val name: String,
+    val total: Int,
+    val startEnabled: Boolean,
+    val startLabel: String,
+    val showPreparationHint: Boolean,
+    val nextRepeatAt: Long?,
+    val sessionResultAvailable: Boolean
+)
+
 @Composable
 private fun DeckCard(
-    library: LibraryUi,
+    libraryState: State<LibraryUi>,
     decks: List<DeckEntity>,
     canSwitch: Boolean,
     onSelectDeck: (Long) -> Unit,
     onStartSession: () -> Unit,
     onOpenSessionResult: () -> Unit
 ) {
+    val card by remember(libraryState) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val library = libraryState.value
+            val startEnabled = library.sessionActive || (!library.importing && library.readyToStudy > 0)
+            DeckCardUi(
+                deckId = library.deck?.id,
+                name = library.deck?.name ?: "Deck",
+                total = library.total,
+                startEnabled = startEnabled,
+                startLabel = when {
+                    library.sessionActive && library.sessionPaused -> "Resume session"
+                    library.sessionActive -> "Return to session"
+                    library.importing -> "Importing deck…"
+                    library.readyToStudy > 0 -> "Start session"
+                    library.remaining > 0 -> "Waiting for audio"
+                    else -> "Nothing due right now"
+                },
+                showPreparationHint = !startEnabled && !library.importing && library.remaining > 0,
+                nextRepeatAt = library.nextRepeatAt?.takeIf { !library.sessionActive && library.remaining == 0 },
+                sessionResultAvailable = library.sessionResultAvailable
+            )
+        }
+    }
     LibraryPanel(featured = true) {
         val colors = MaterialTheme.colorScheme
         Text(
@@ -239,12 +269,12 @@ private fun DeckCard(
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    library.deck?.name ?: "Deck",
+                    card.name,
                     modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.headlineLarge
                 )
                 Text(
-                    if (library.total == 1) "1 card" else "${library.total} cards",
+                    if (card.total == 1) "1 card" else "${card.total} cards",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant
                 )
@@ -254,51 +284,40 @@ private fun DeckCard(
             }
         }
         if (decks.size > 1) {
-            DeckMenu(decks, library.deck?.id, canSwitch, onSelectDeck) { open ->
+            DeckMenu(decks, card.deckId, canSwitch, onSelectDeck) { open ->
                 TextButton(onClick = open, enabled = canSwitch, contentPadding = PaddingValues(horizontal = 4.dp)) {
                     Text("Switch deck")
                     Icon(Icons.Outlined.ExpandMore, contentDescription = null)
                 }
             }
         }
-        val startEnabled = library.sessionActive || (!library.importing && library.readyToStudy > 0)
-        val startLabel = when {
-            library.sessionActive && library.sessionPaused -> "Resume session"
-            library.sessionActive -> "Return to session"
-            library.importing -> "Importing deck…"
-            library.readyToStudy > 0 -> "Start session"
-            library.remaining > 0 -> "Waiting for audio"
-            else -> "Nothing due right now"
-        }
         Button(
             onClick = onStartSession,
-            enabled = startEnabled,
+            enabled = card.startEnabled,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 54.dp),
             shape = RoundedCornerShape(14.dp)
         ) {
-            if (startEnabled) {
+            if (card.startEnabled) {
                 Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.size(8.dp))
             }
-            Text(startLabel, style = MaterialTheme.typography.titleMedium)
+            Text(card.startLabel, style = MaterialTheme.typography.titleMedium)
         }
-        if (!startEnabled && !library.importing && library.remaining > 0) {
+        if (card.showPreparationHint) {
             Text(
                 "Prepare offline audio for a due or new card to start.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant
             )
         }
-        if (!library.sessionActive && library.remaining == 0) {
-            library.nextRepeatAt?.let {
-                Text(nextRepeatLabel(it), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            }
+        card.nextRepeatAt?.let {
+            Text(nextRepeatLabel(it), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
         HorizontalDivider(color = colors.onPrimaryContainer.copy(alpha = 0.16f))
-        DeckStats(library)
-        if (library.sessionResultAvailable) {
+        DeckStats(libraryState)
+        if (card.sessionResultAvailable) {
             TextButton(
                 onClick = onOpenSessionResult,
                 contentPadding = PaddingValues(horizontal = 4.dp)
@@ -310,39 +329,50 @@ private fun DeckCard(
 @Composable
 private fun DeckMark(modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
-    Canvas(modifier.size(width = 84.dp, height = 68.dp)) {
-        val cardSize = Size(50.dp.toPx(), 34.dp.toPx())
-        val front = Offset(18.dp.toPx(), 18.dp.toPx())
-        val back = Offset(22.dp.toPx(), 16.dp.toPx())
-        val corner = CornerRadius(5.dp.toPx())
-        val stroke = Stroke(width = 1.dp.toPx())
-        val ink = colors.onPrimaryContainer
-        drawCircle(colors.primaryContainer, radius = 30.dp.toPx())
-        rotate(-16f) {
-            drawRoundRect(colors.surfaceContainerLowest, back, cardSize, corner)
-            drawRoundRect(ink, back, cardSize, corner, style = stroke)
-        }
-        rotate(10f) {
-            drawRoundRect(colors.surfaceContainerLowest, front, cardSize, corner)
-            drawRoundRect(ink, front, cardSize, corner, style = stroke)
-            listOf(5, 11, 17, 9, 5).forEachIndexed { index, height ->
-                val x = center.x + ((index - 2) * 5).dp.toPx()
-                val halfHeight = height.dp.toPx() / 2f
-                drawLine(
-                    colors.primary,
-                    start = Offset(x, center.y - halfHeight),
-                    end = Offset(x, center.y + halfHeight),
-                    strokeWidth = 1.8.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
+    Spacer(
+        modifier
+            .size(width = 84.dp, height = 68.dp)
+            .drawWithCache {
+                val cardSize = Size(50.dp.toPx(), 34.dp.toPx())
+                val front = Offset(18.dp.toPx(), 18.dp.toPx())
+                val back = Offset(22.dp.toPx(), 16.dp.toPx())
+                val corner = CornerRadius(5.dp.toPx())
+                val stroke = Stroke(width = 1.dp.toPx())
+                val circleRadius = 30.dp.toPx()
+                val waveSpacing = 5.dp.toPx()
+                val waveStrokeWidth = 1.8.dp.toPx()
+                val waveHalfHeights = listOf(5, 11, 17, 9, 5).map { it.dp.toPx() / 2f }
+                val ink = colors.onPrimaryContainer
+                onDrawBehind {
+                    drawCircle(colors.primaryContainer, radius = circleRadius)
+                    rotate(-16f) {
+                        drawRoundRect(colors.surfaceContainerLowest, back, cardSize, corner)
+                        drawRoundRect(ink, back, cardSize, corner, style = stroke)
+                    }
+                    rotate(10f) {
+                        drawRoundRect(colors.surfaceContainerLowest, front, cardSize, corner)
+                        drawRoundRect(ink, front, cardSize, corner, style = stroke)
+                        for (index in waveHalfHeights.indices) {
+                            val x = center.x + (index - 2) * waveSpacing
+                            val halfHeight = waveHalfHeights[index]
+                            drawLine(
+                                colors.primary,
+                                start = Offset(x, center.y - halfHeight),
+                                end = Offset(x, center.y + halfHeight),
+                                strokeWidth = waveStrokeWidth,
+                                cap = StrokeCap.Round
+                            )
+                        }
+                    }
+                }
             }
-        }
-    }
+    )
 }
 
 @Composable
-private fun DeckStats(library: LibraryUi) {
+private fun DeckStats(libraryState: State<LibraryUi>) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val library = libraryState.value
         if (maxWidth < 265.dp || LocalDensity.current.fontScale > 1.2f) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 StatValue("To review", library.due, library.preparedDue)
@@ -372,12 +402,11 @@ private fun StatValue(title: String, value: Int, ready: Int?, modifier: Modifier
 
 @Composable
 private fun AudioPreparationCard(
-    modifier: Modifier,
     library: State<LibraryUi>,
     prep: State<PrepProgress>,
     viewModel: AppViewModel
 ) {
-    LibraryPanel(modifier = modifier) {
+    LibraryPanel {
         LibrarySectionHeading("Offline audio", Icons.Outlined.GraphicEq)
         Text(
             "Use the deck’s recordings to study offline. Android text-to-speech fills in missing audio.",
@@ -586,12 +615,11 @@ private fun ImportStatus(state: ImportStateEntity) {
 
 @Composable
 private fun LibraryPanel(
-    modifier: Modifier = Modifier,
     featured: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Surface(
-        modifier = modifier
+        modifier = Modifier
             .widthIn(max = 600.dp)
             .fillMaxWidth(),
         color = if (featured) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,

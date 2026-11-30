@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,8 +21,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Accessibility
@@ -128,94 +128,87 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
             modifier = Modifier.fillMaxSize().padding(padding),
             contentAlignment = Alignment.TopCenter
         ) {
-            LazyColumn(
-                modifier = Modifier.widthIn(max = 600.dp).fillMaxSize(),
-                contentPadding = PaddingValues(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 28.dp),
+            // This form has a fixed set of sections. Keep expanded controls composed as they
+            // scroll out of view so scrolling back does not rebuild a whole card in one frame.
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 600.dp)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (showActiveDeck) {
-                    item(key = "active-deck") {
-                        ActiveDeckSettings(viewModel, activeDeck.value, decks.value, library, prep)
-                    }
+                    ActiveDeckSettings(viewModel, activeDeck.value, decks.value, library, prep)
                 }
-                item(key = "study") {
-                    val deck = activeDeck.value
-                    SettingsSection(
-                        title = "Study",
-                        summary = if (deck == null) "Review ratings" else "New cards, retention and review ratings",
-                        icon = Icons.Outlined.Book,
-                        contentKey = deck?.id ?: "no-deck"
-                    ) {
-                        if (deck != null) {
-                            SettingsLabel("Deck schedule")
-                            DeckStudySettings(
-                                deck = deck,
-                                defaultNewLimit = settings.value.dailyNewLimit,
-                                onSaveStudySettings = { limit, retention ->
-                                    viewModel.setStudySettings(deck.id, limit, retention)
-                                }
-                            )
-                            SettingsDivider()
-                        }
-                        SettingToggle(
-                            title = "Enable Hard and Easy",
-                            summary = "Add two grades to the answer screen and the volume-key choices.",
-                            checked = settings.value.fourRatingsEnabled,
-                            onCheckedChange = viewModel::setFourRatingsEnabled
-                        )
-                        if (deck != null) {
-                            SettingsDetails("Advanced scheduling") {
-                                DeckSchedulerSettings(
-                                    deck = deck,
-                                    onQueueOptions = { learning, relearning, ahead, order ->
-                                        viewModel.setQueueOptions(deck.id, learning, relearning, ahead, order)
-                                    },
-                                    onSaveWeights = { viewModel.setFsrsWeights(deck.id, it) }
-                                )
+                val deck = activeDeck.value
+                SettingsSection(
+                    title = "Study",
+                    summary = if (deck == null) "Review ratings" else "New cards, retention and review ratings",
+                    icon = Icons.Outlined.Book,
+                    contentKey = deck?.id ?: "no-deck"
+                ) {
+                    if (deck != null) {
+                        SettingsLabel("Deck schedule")
+                        DeckStudySettings(
+                            deck = deck,
+                            defaultNewLimit = settings.value.dailyNewLimit,
+                            onSaveStudySettings = { limit, retention ->
+                                viewModel.setStudySettings(deck.id, limit, retention)
                             }
+                        )
+                        SettingsDivider()
+                    }
+                    SettingToggle(
+                        title = "Enable Hard and Easy",
+                        summary = "Add two grades to the answer screen and the volume-key choices.",
+                        checked = settings.value.fourRatingsEnabled,
+                        onCheckedChange = viewModel::setFourRatingsEnabled
+                    )
+                    if (deck != null) {
+                        SettingsDetails("Advanced scheduling") {
+                            DeckSchedulerSettings(
+                                deck = deck,
+                                onQueueOptions = { learning, relearning, ahead, order ->
+                                    viewModel.setQueueOptions(deck.id, learning, relearning, ahead, order)
+                                },
+                                onSaveWeights = { viewModel.setFsrsWeights(deck.id, it) }
+                            )
                         }
                     }
                 }
-                item(key = "audio") {
-                    SettingsSection(
-                        title = "Audio",
-                        summary = "Pronunciation, playback and offline audio",
-                        icon = Icons.Outlined.Headphones
-                    ) {
-                        AudioSettings(viewModel, settings, activeDeck, library, prep)
-                    }
+                SettingsSection(
+                    title = "Audio",
+                    summary = "Pronunciation, playback and offline audio",
+                    icon = Icons.Outlined.Headphones
+                ) {
+                    AudioSettings(viewModel, settings, activeDeck, library, prep)
                 }
-                item(key = "volume-keys") {
-                    SettingsSection(
-                        title = "Hardware volume keys",
-                        summary = "Control a session with your phone’s buttons",
-                        icon = Icons.Outlined.VolumeUp
-                    ) {
-                        HardwareKeySettings(viewModel, settings.value)
-                    }
+                SettingsSection(
+                    title = "Hardware volume keys",
+                    summary = "Control a session with your phone’s buttons",
+                    icon = Icons.Outlined.VolumeUp
+                ) {
+                    HardwareKeySettings(viewModel, settings.value)
                 }
-                item(key = "backup") {
-                    SettingsSection(
-                        title = "Backup and restore",
-                        summary = "Export or restore your study data",
-                        icon = Icons.Outlined.SaveAlt
-                    ) {
-                        BackupControls(viewModel)
-                    }
+                SettingsSection(
+                    title = "Backup and restore",
+                    summary = "Export or restore your study data",
+                    icon = Icons.Outlined.SaveAlt
+                ) {
+                    BackupControls(viewModel)
                 }
-                item(key = "about") {
-                    SettingsSection(
-                        title = "About",
-                        summary = "Anki Background and the FSRS-6 scheduler",
-                        icon = Icons.Outlined.Info
-                    ) {
-                        SettingsLabel("Scheduler · FSRS-6")
-                        SettingsNote(
-                            "“Remembered” maps to Good and “Forgot” maps to Again. " +
-                                "Fuzzing is disabled so scheduling is deterministic."
-                        )
-                        SettingsNote("Implementation · io.github.open-spaced-repetition:fsrs:1.0.0")
-                    }
+                SettingsSection(
+                    title = "About",
+                    summary = "Anki Background and the FSRS-6 scheduler",
+                    icon = Icons.Outlined.Info
+                ) {
+                    SettingsLabel("Scheduler · FSRS-6")
+                    SettingsNote(
+                        "“Remembered” maps to Good and “Forgot” maps to Again. " +
+                            "Fuzzing is disabled so scheduling is deterministic."
+                    )
+                    SettingsNote("Implementation · io.github.open-spaced-repetition:fsrs:1.0.0")
                 }
             }
         }
