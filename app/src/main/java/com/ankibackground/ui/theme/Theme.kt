@@ -2,6 +2,9 @@ package com.ankibackground.ui.theme
 
 import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -10,53 +13,82 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
-private val Green = Color(0xFF1F5C4A)
-private val GreenLight = Color(0xFF3E826C)
-private val Sand = Color(0xFFF8F5F0)
-private val Ink = Color(0xFF1C1B1A)
-private val Amber = Color(0xFFB4690E)
-private val Red = Color(0xFF9B2C2C)
-
 private val LightScheme = lightColorScheme(
-    primary = Green,
+    primary = Color(0xFF245A49),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFCDEBDD),
-    onPrimaryContainer = Color(0xFF002117),
-    secondary = Color(0xFF6B5E3E),
+    primaryContainer = Color(0xFFD8EBDE),
+    onPrimaryContainer = Color(0xFF12392C),
+    secondary = Color(0xFF685A41),
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFF2E2B8),
-    onSecondaryContainer = Color(0xFF241A00),
-    tertiary = Amber,
-    background = Sand,
-    onBackground = Ink,
-    surface = Color(0xFFFFFBF6),
-    onSurface = Ink,
-    surfaceVariant = Color(0xFFE7E1D8),
-    onSurfaceVariant = Color(0xFF4A463F),
-    error = Red,
-    outline = Color(0xFF7A756C)
+    secondaryContainer = Color(0xFFEFE4CF),
+    onSecondaryContainer = Color(0xFF3D3120),
+    tertiary = Color(0xFF895136),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFF9E0D3),
+    onTertiaryContainer = Color(0xFF482816),
+    background = Color(0xFFF8F5F0),
+    onBackground = Color(0xFF202923),
+    surface = Color(0xFFF8F5F0),
+    onSurface = Color(0xFF202923),
+    surfaceVariant = Color(0xFFE9E6DC),
+    onSurfaceVariant = Color(0xFF505A52),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF5F2EB),
+    surfaceContainer = Color(0xFFF0EDE5),
+    surfaceContainerHigh = Color(0xFFEAE7DF),
+    surfaceContainerHighest = Color(0xFFE5E2D9),
+    outline = Color(0xFF737E74),
+    outlineVariant = Color(0xFFC9CEC3),
+    error = Color(0xFF993E38)
 )
 
 private val DarkScheme = darkColorScheme(
-    primary = Color(0xFF8FD5B9),
-    onPrimary = Color(0xFF00382A),
-    primaryContainer = Color(0xFF00513D),
-    onPrimaryContainer = Color(0xFFAAEFD2),
-    secondary = Color(0xFFD8C58C),
-    onSecondary = Color(0xFF3B2F0B),
-    secondaryContainer = Color(0xFF53451D),
-    onSecondaryContainer = Color(0xFFF5E1A9),
-    tertiary = Color(0xFFFFB86B),
-    background = Color(0xFF141412),
-    onBackground = Color(0xFFE8E2DA),
-    surface = Color(0xFF1C1B19),
-    onSurface = Color(0xFFE8E2DA),
-    surfaceVariant = Color(0xFF4A463F),
-    onSurfaceVariant = Color(0xFFCBC5BB),
-    error = Color(0xFFFFB4AB),
-    outline = Color(0xFF958F86)
+    primary = Color(0xFF9ED7B8),
+    onPrimary = Color(0xFF11392A),
+    primaryContainer = Color(0xFF234939),
+    onPrimaryContainer = Color(0xFFD5EFDD),
+    secondary = Color(0xFFD6C29C),
+    onSecondary = Color(0xFF382D19),
+    secondaryContainer = Color(0xFF473C2A),
+    onSecondaryContainer = Color(0xFFF4E4C8),
+    tertiary = Color(0xFFF0B99A),
+    onTertiary = Color(0xFF4E2D1A),
+    tertiaryContainer = Color(0xFF583D2F),
+    onTertiaryContainer = Color(0xFFFBE2D3),
+    background = Color(0xFF151B17),
+    onBackground = Color(0xFFE4E9DE),
+    surface = Color(0xFF151B17),
+    onSurface = Color(0xFFE4E9DE),
+    surfaceVariant = Color(0xFF343E35),
+    onSurfaceVariant = Color(0xFFBCC7B9),
+    surfaceContainerLowest = Color(0xFF101511),
+    surfaceContainerLow = Color(0xFF1C221D),
+    surfaceContainer = Color(0xFF222923),
+    surfaceContainerHigh = Color(0xFF29312A),
+    surfaceContainerHighest = Color(0xFF323A33),
+    outline = Color(0xFF909E90),
+    outlineVariant = Color(0xFF465347),
+    error = Color(0xFFFFB4AB)
+)
+
+private val StudyTypography = Typography().let { base ->
+    base.copy(
+        displayMedium = base.displayMedium.copy(fontFamily = FontFamily.Serif),
+        displaySmall = base.displaySmall.copy(fontFamily = FontFamily.Serif),
+        headlineLarge = base.headlineLarge.copy(fontFamily = FontFamily.Serif),
+        headlineMedium = base.headlineMedium.copy(fontFamily = FontFamily.Serif),
+        headlineSmall = base.headlineSmall.copy(fontFamily = FontFamily.Serif)
+    )
+}
+
+private val StudyShapes = Shapes(
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(24.dp)
 )
 
 @Composable
@@ -77,5 +109,5 @@ fun AnkiBackgroundTheme(
             }
         }
     }
-    MaterialTheme(colorScheme = scheme, content = content)
+    MaterialTheme(colorScheme = scheme, typography = StudyTypography, shapes = StudyShapes, content = content)
 }

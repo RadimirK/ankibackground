@@ -29,22 +29,28 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
         setContent {
             AnkiBackgroundTheme {
-                AppRoot()
+                AppRoot(onFirstStudy = ::requestSessionNotifications)
             }
+        }
+    }
+
+    private fun requestSessionNotifications() {
+        if (Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) return
+        val preferences = getPreferences(MODE_PRIVATE)
+        if (!preferences.getBoolean("askedForSessionNotifications", false)) {
+            preferences.edit().putBoolean("askedForSessionNotifications", true).apply()
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 }
 
 @Composable
-private fun AppRoot() {
+private fun AppRoot(onFirstStudy: () -> Unit) {
     val viewModel: AppViewModel = viewModel()
     val navController = rememberNavController()
 
@@ -59,13 +65,14 @@ private fun AppRoot() {
             LibraryScreen(
                 viewModel = viewModel,
                 onStartSession = {
+                    onFirstStudy()
                     viewModel.startSession()
-                    navController.navigate("session")
+                    navController.navigate("session") { launchSingleTop = true }
                 },
                 onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } },
                 onOpenSessionResult = {
                     viewModel.restoreResult()
-                    navController.navigate("session")
+                    navController.navigate("session") { launchSingleTop = true }
                 }
             )
         }

@@ -33,9 +33,7 @@ import com.ankibackground.srs.FsrsWeights
 internal fun DeckStudySettings(
     deck: DeckEntity,
     defaultNewLimit: Int,
-    onSaveStudySettings: (Int?, Int) -> Unit,
-    onQueueOptions: (String, String, Int, QueueOrder) -> Unit,
-    onSaveWeights: (String?) -> Unit
+    onSaveStudySettings: (Int?, Int) -> Unit
 ) {
     var dailyLimit by rememberSaveable(deck.id, deck.dailyNewLimit) {
         mutableStateOf(deck.dailyNewLimit?.toString().orEmpty())
@@ -88,7 +86,14 @@ internal fun DeckStudySettings(
     ) {
         Text("Save study settings")
     }
+}
 
+@Composable
+internal fun DeckSchedulerSettings(
+    deck: DeckEntity,
+    onQueueOptions: (String, String, Int, QueueOrder) -> Unit,
+    onSaveWeights: (String?) -> Unit
+) {
     var editingQueue by rememberSaveable(deck.id) { mutableStateOf(false) }
     TextButton(onClick = { editingQueue = true }) { Text("Learning steps and queue") }
     if (editingQueue) {

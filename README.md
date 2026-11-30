@@ -7,6 +7,8 @@ An Android app for reviewing Anki cards by ear. Listen to a prompt, reveal the a
 
 [Руководство на русском](docs/guide.md) · [Report an issue](https://github.com/RadimirK/ankibackground/issues)
 
+![Library, answer card, and settings in Anki Background](docs/screenshots/interface.png)
+
 ## Features
 
 - Use the volume buttons to reveal, grade, or replay a card. Short presses and long presses can be mapped separately.
@@ -36,8 +38,8 @@ cd ankibackground
 ```
 
 1. Open the app and tap **Choose .apkg file** to import a supported deck.
-2. **Kaishi** comes with recorded audio. For **DE1K**, install an offline English voice in Android’s text-to-speech settings, then tap **Check voices** and **Prepare offline audio** in the app.
-3. Tap **Start session**. For screen-off controls, enable **Use volume keys during sessions** in Settings and grant the accessibility permission. By default, volume up reveals the answer or grades it **Good**, volume down grades it **Again**, and holding either button replays the audio.
+2. **Kaishi** comes with recorded audio. For **DE1K**, install an offline English voice in Android’s text-to-speech settings, then open **Settings → Audio**, tap **Check voices**, and choose **Prepare offline audio**.
+3. Tap **Start session**. For screen-off controls, enable **Use volume keys during sessions** under **Settings → Hardware volume keys** and grant the accessibility permission. By default, volume up reveals the answer or grades it **Good**, volume down grades it **Again**, and holding either button replays the audio.
 
 ## Development
 

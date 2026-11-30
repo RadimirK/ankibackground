@@ -2,20 +2,27 @@ package com.ankibackground.ui
 
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Replay
@@ -23,29 +30,34 @@ import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankibackground.data.Side
 import com.ankibackground.session.Phase
@@ -74,33 +86,35 @@ fun SessionScreen(
     val renderedSnapshot = snapshot
     var finishTarget by remember { mutableStateOf<SessionSnapshot?>(null) }
 
-    BackHandler {
+    val leaveSession = {
         if (snapshot.phase == Phase.FINISHED) viewModel.dismissResult()
         onBack()
     }
+    BackHandler(onBack = leaveSession)
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Session") },
+                title = { Text("Study session", modifier = Modifier.semantics { heading() }) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                ),
                 navigationIcon = {
-                    IconButton(onClick = {
-                        if (snapshot.phase == Phase.FINISHED) viewModel.dismissResult()
-                        onBack()
-                    }) {
+                    IconButton(onClick = leaveSession) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
-                    if (snapshot.active) {
+                    if (renderedSnapshot.active) {
                         IconButton(onClick = {
-                            val action = if (renderedSnapshot.paused) SessionControl.RESUME else SessionControl.PAUSE
+                            val action = if (renderedSnapshot.paused) SessionControl.RESUME
+                            else SessionControl.PAUSE
                             viewModel.control(renderedSnapshot, action)
                         }) {
                             Icon(
-                                if (snapshot.phase == Phase.PAUSED) Icons.Outlined.PlayArrow
+                                if (renderedSnapshot.paused) Icons.Outlined.PlayArrow
                                 else Icons.Outlined.Pause,
-                                contentDescription = if (snapshot.phase == Phase.PAUSED) "Resume" else "Pause"
+                                contentDescription = if (renderedSnapshot.paused) "Resume" else "Pause"
                             )
                         }
                         IconButton(onClick = { finishTarget = renderedSnapshot }) {
@@ -111,41 +125,40 @@ fun SessionScreen(
             )
         }
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 20.dp)
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+        val scrollState = key(snapshot.presentationId, snapshot.side) { rememberScrollState() }
+        Box(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentAlignment = Alignment.TopCenter
         ) {
-            Spacer(Modifier.height(4.dp))
-            when (snapshot.phase) {
-                Phase.FINISHED -> FinishedContent(
-                    snapshot = snapshot,
-                    fourRatingsEnabled = settings.fourRatingsEnabled,
-                    onUndo = { viewModel.undoGrade(renderedSnapshot) },
-                    onDone = {
-                        viewModel.dismissResult()
-                        onBack()
-                    }
-                )
-                Phase.IDLE -> IdleContent(onStart = viewModel::startSession)
-                else -> ActiveContent(
-                    snapshot = snapshot,
-                    fourRatingsEnabled = settings.fourRatingsEnabled,
-                    keyHints = keyHints,
-                    onReveal = { viewModel.control(renderedSnapshot, SessionControl.REVEAL) },
-                    onGrade = { viewModel.grade(renderedSnapshot, it) },
-                    onUndo = { viewModel.undoGrade(renderedSnapshot) },
-                    onResume = { viewModel.control(renderedSnapshot, SessionControl.RESUME) },
-                    onPause = { viewModel.control(renderedSnapshot, SessionControl.PAUSE) },
-                    onReplay = viewModel::replay,
-                    onFinish = { finishTarget = renderedSnapshot }
-                )
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 600.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                when (snapshot.phase) {
+                    Phase.FINISHED -> FinishedContent(
+                        snapshot = snapshot,
+                        fourRatingsEnabled = settings.fourRatingsEnabled,
+                        onUndo = { viewModel.undoGrade(renderedSnapshot) },
+                        onDone = leaveSession
+                    )
+                    Phase.IDLE -> IdleContent(onStart = viewModel::startSession)
+                    else -> ActiveContent(
+                        snapshot = snapshot,
+                        fourRatingsEnabled = settings.fourRatingsEnabled,
+                        keyHints = keyHints,
+                        onReveal = { viewModel.control(renderedSnapshot, SessionControl.REVEAL) },
+                        onGrade = { viewModel.grade(renderedSnapshot, it) },
+                        onUndo = { viewModel.undoGrade(renderedSnapshot) },
+                        onResume = { viewModel.control(renderedSnapshot, SessionControl.RESUME) },
+                        onReplay = viewModel::replay
+                    )
+                }
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -153,12 +166,7 @@ fun SessionScreen(
         AlertDialog(
             onDismissRequest = { finishTarget = null },
             title = { Text("Finish session?") },
-            text = {
-                Text(
-                    "The current card is not graded. It stays in the queue and will be shown " +
-                        "again later. The session summary will be shown."
-                )
-            },
+            text = { Text("The current card stays in the queue without a grade.") },
             confirmButton = {
                 TextButton(onClick = {
                     finishTarget = null
@@ -181,170 +189,235 @@ private fun ActiveContent(
     onGrade: (Rating) -> Unit,
     onUndo: () -> Unit,
     onResume: () -> Unit,
-    onPause: () -> Unit,
-    onReplay: () -> Unit,
-    onFinish: () -> Unit
+    onReplay: () -> Unit
 ) {
-    if (snapshot.phase == Phase.PAUSED) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+    val colors = MaterialTheme.colorScheme
+    val isPaused = snapshot.phase == Phase.PAUSED
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "Card ${snapshot.reviewed + 1}",
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall
+        )
+        Text(
+            "${snapshot.reviewed} reviewed",
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.onSurfaceVariant,
+            textAlign = TextAlign.End
+        )
+    }
+
+    if (isPaused) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+            shape = MaterialTheme.shapes.medium,
+            color = colors.secondaryContainer
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Paused", style = MaterialTheme.typography.titleMedium)
                 Text(
                     snapshot.message ?: "Resume to replay this side from the beginning.",
-                    style = MaterialTheme.typography.bodySmall
+                    style = MaterialTheme.typography.bodyMedium
                 )
             }
         }
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (snapshot.showsWord) {
-                Text(
-                    snapshot.word,
-                    fontSize = 42.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center
-                )
-                if (snapshot.forms.isNotEmpty()) {
-                    Text(
-                        snapshot.forms.joinToString(" · "),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-            if (snapshot.side == Side.ANSWER) {
-                Spacer(Modifier.height(4.dp))
-                snapshot.definitions.forEach { definition ->
-                    Text(
-                        "• $definition",
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                if (snapshot.example.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        snapshot.example,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                if (snapshot.translation.isNotBlank()) {
-                    Text(
-                        snapshot.translation,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            } else {
-                Text(
-                    "Listen and recall the meaning. The answer stays hidden until you reveal it.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
-    }
+    StudyCard(snapshot)
 
-    if (snapshot.message != null && snapshot.phase != Phase.PAUSED) {
+    snapshot.message?.takeUnless { isPaused }?.let { message ->
         Text(
-            snapshot.message!!,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center
+            message,
+            modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceVariant
         )
     }
 
-    Text(
-        buildString {
-            append("Reviewed ${snapshot.reviewed} · Good ${snapshot.good} · Again ${snapshot.again}")
-            if (fourRatingsEnabled || snapshot.hard > 0 || snapshot.easy > 0) {
-                append(" · Hard ${snapshot.hard} · Easy ${snapshot.easy}")
-            }
-        },
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        textAlign = TextAlign.Center
-    )
-
     when {
-        snapshot.phase == Phase.PAUSED -> {
-            Button(
-                onClick = onResume,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-            ) {
-                Icon(Icons.Outlined.PlayArrow, contentDescription = null)
-                Spacer(Modifier.size(8.dp))
-                Text("Resume this side", style = MaterialTheme.typography.titleMedium)
-            }
-        }
-        snapshot.side == Side.QUESTION -> {
-            Button(
-                onClick = onReveal,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(60.dp)
-            ) {
-                Text("Reveal answer", style = MaterialTheme.typography.titleMedium)
-            }
-        }
+        isPaused -> SessionAction("Resume this side", onResume, leadingIcon = Icons.Outlined.PlayArrow)
+        snapshot.side == Side.QUESTION ->
+            SessionAction("Reveal answer", onReveal, trailingIcon = Icons.AutoMirrored.Outlined.ArrowForward)
         else -> {
-            sessionRatings(fourRatingsEnabled).chunked(if (fourRatingsEnabled) 2 else 1).forEach { ratings ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ratings.forEach { rating ->
-                        GradeButton(
-                            rating = rating,
-                            interval = snapshot.ratingIntervals[rating]?.label,
-                            onClick = { onGrade(rating) },
-                            modifier = Modifier.weight(1f)
-                        )
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "How well did you remember?",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.semantics { heading() }
+                )
+                sessionRatings(fourRatingsEnabled).chunked(2).forEach { ratings ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ratings.forEach { rating ->
+                            GradeButton(
+                                rating = rating,
+                                interval = snapshot.ratingIntervals[rating]?.label,
+                                onClick = { onGrade(rating) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        OutlinedButton(onClick = onReplay, enabled = snapshot.phase != Phase.PAUSED) {
-            Icon(Icons.Outlined.Replay, contentDescription = null)
-            Spacer(Modifier.size(6.dp))
-            Text("Replay")
-        }
-        if (snapshot.phase != Phase.PAUSED) {
-            OutlinedButton(onClick = onPause) {
-                Icon(Icons.Outlined.Pause, contentDescription = null)
-                Spacer(Modifier.size(6.dp))
-                Text("Pause")
+    if (!isPaused || snapshot.canUndo) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (!isPaused) {
+                TextButton(onClick = onReplay) {
+                    Icon(Icons.Outlined.Replay, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Replay")
+                }
             }
-        }
-        OutlinedButton(onClick = onFinish) {
-            Icon(Icons.Outlined.Stop, contentDescription = null)
-            Spacer(Modifier.size(6.dp))
-            Text("Finish")
+            if (snapshot.canUndo) TextButton(onClick = onUndo) { Text("Undo last grade") }
         }
     }
 
-    if (snapshot.canUndo) TextButton(onClick = onUndo) { Text("Undo last grade") }
+    if (snapshot.reviewed > 0) {
+        Text(
+            ratingCounts(snapshot, fourRatingsEnabled).joinToString("  ·  ") { (label, count) -> "$label $count" },
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+    }
     if (keyHints.isNotEmpty()) KeyHints(keyHints)
+}
+
+@Composable
+private fun StudyCard(snapshot: SessionSnapshot) {
+    val colors = MaterialTheme.colorScheme
+    val isAnswer = snapshot.side == Side.ANSWER
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = colors.surfaceContainerLowest,
+        border = BorderStroke(1.dp, colors.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = if (isAnswer) colors.primaryContainer else colors.surfaceContainerHigh,
+                contentColor = if (isAnswer) colors.onPrimaryContainer else colors.onSurfaceVariant
+            ) {
+                Text(
+                    if (isAnswer) "Answer" else "Question",
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        .semantics { heading() },
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+            if (!isAnswer && (!snapshot.showsWord || snapshot.word.isBlank())) {
+                SessionIcon(Icons.Outlined.Headphones)
+                Text(
+                    "Listen and recall",
+                    style = MaterialTheme.typography.headlineMedium,
+                    textAlign = TextAlign.Center
+                )
+            }
+            if (snapshot.showsWord) {
+                if (snapshot.word.isNotBlank()) {
+                    Text(
+                        snapshot.word,
+                        style = MaterialTheme.typography.displaySmall,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                if (snapshot.forms.isNotEmpty()) {
+                    Text(
+                        snapshot.forms.joinToString(" · "),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = colors.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+            if (isAnswer) {
+                AnswerDetails(snapshot)
+            } else if (snapshot.showsWord && snapshot.word.isNotBlank()) {
+                Text(
+                    "Listen and recall the meaning.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnswerDetails(snapshot: SessionSnapshot) {
+    val colors = MaterialTheme.colorScheme
+    if (snapshot.definitions.isNotEmpty()) {
+        HorizontalDivider(color = colors.outlineVariant)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Meaning", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+            snapshot.definitions.forEach { definition ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (snapshot.definitions.size > 1) Text("•", color = colors.primary)
+                    Text(definition, style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+        }
+    }
+    if (snapshot.example.isNotBlank() || snapshot.translation.isNotBlank()) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            color = colors.surfaceContainerLow
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Example", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+                if (snapshot.example.isNotBlank()) {
+                    Text(snapshot.example, style = MaterialTheme.typography.bodyLarge)
+                }
+                if (snapshot.translation.isNotBlank()) {
+                    Text(
+                        snapshot.translation,
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionAction(
+    label: String,
+    onClick: () -> Unit,
+    leadingIcon: ImageVector? = null,
+    trailingIcon: ImageVector? = null
+) {
+    Button(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        shape = MaterialTheme.shapes.medium
+    ) {
+        if (leadingIcon != null) {
+            Icon(leadingIcon, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(label, style = MaterialTheme.typography.titleMedium)
+        if (trailingIcon != null) {
+            Spacer(Modifier.width(8.dp))
+            Icon(trailingIcon, contentDescription = null, modifier = Modifier.size(20.dp))
+        }
+    }
 }
 
 @Composable
@@ -352,47 +425,64 @@ private fun GradeButton(rating: Rating, interval: String?, onClick: () -> Unit, 
     val colors = MaterialTheme.colorScheme
     Button(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.heightIn(min = 64.dp),
+        shape = MaterialTheme.shapes.medium,
         colors = when (rating) {
-            Rating.AGAIN -> ButtonDefaults.buttonColors(colors.error, colors.onError)
+            Rating.AGAIN -> ButtonDefaults.buttonColors(colors.errorContainer, colors.onErrorContainer)
             Rating.GOOD -> ButtonDefaults.buttonColors()
-            Rating.HARD, Rating.EASY -> ButtonDefaults.buttonColors(colors.secondaryContainer, colors.onSecondaryContainer)
+            Rating.HARD -> ButtonDefaults.buttonColors(colors.secondaryContainer, colors.onSecondaryContainer)
+            Rating.EASY -> ButtonDefaults.buttonColors(colors.primaryContainer, colors.onPrimaryContainer)
         }
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(rating.label, style = MaterialTheme.typography.titleMedium)
-            if (interval != null) Text(interval, style = MaterialTheme.typography.labelMedium)
+            Text(
+                rating.label,
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center
+            )
+            if (interval != null) {
+                Text(interval, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
+            }
         }
     }
 }
 
 @Composable
 private fun KeyHints(hints: List<String>) {
-    Card(
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            hints.forEach { hint -> Text(hint, style = MaterialTheme.typography.bodySmall) }
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Volume controls", style = MaterialTheme.typography.titleSmall)
+            hints.forEach { hint ->
+                Text(
+                    hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun IdleContent(onStart: () -> Unit) {
+    SessionIcon(Icons.Outlined.Headphones)
     Text(
-        "Session is not running",
-        style = MaterialTheme.typography.headlineSmall
+        "Start a study session",
+        style = MaterialTheme.typography.headlineMedium,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.semantics { heading() }
     )
     Text(
-        "Start a session to load the next available card.",
+        "Listen to each card and recall its meaning before revealing the answer.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center
     )
-    Button(onClick = onStart, modifier = Modifier.fillMaxWidth()) {
-        Text("Start session")
-    }
+    SessionAction("Start session", onStart, leadingIcon = Icons.Outlined.PlayArrow)
 }
 
 @Composable
@@ -402,50 +492,94 @@ private fun FinishedContent(
     onUndo: () -> Unit,
     onDone: () -> Unit
 ) {
-    Icon(
-        Icons.Outlined.CheckCircle,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(56.dp)
-    )
+    SessionIcon(Icons.Outlined.CheckCircle)
     Text(
         "Session complete",
         style = MaterialTheme.typography.headlineMedium,
-        fontWeight = FontWeight.SemiBold
+        textAlign = TextAlign.Center,
+        modifier = Modifier.semantics { heading() }
     )
-    Text(
-        snapshot.message ?: "Reviewed ${snapshot.reviewed} cards.",
-        style = MaterialTheme.typography.bodyLarge,
-        textAlign = TextAlign.Center
-    )
-    Card(
+    snapshot.message?.takeUnless { it == "Session complete." }?.let { message ->
+        Text(
+            message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+    }
+
+    val colors = MaterialTheme.colorScheme
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+        shape = MaterialTheme.shapes.large,
+        color = colors.surfaceContainerLowest,
+        border = BorderStroke(1.dp, colors.outlineVariant)
     ) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                FinishStat("Reviewed", snapshot.reviewed.toString())
-                FinishStat("Good", snapshot.good.toString())
-                FinishStat("Again", snapshot.again.toString())
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    snapshot.reviewed.toString(),
+                    color = colors.primary,
+                    style = MaterialTheme.typography.displayMedium
+                )
+                Text("Reviewed", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
             }
-            if (fourRatingsEnabled || snapshot.hard > 0 || snapshot.easy > 0) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    FinishStat("Hard", snapshot.hard.toString())
-                    FinishStat("Easy", snapshot.easy.toString())
+            HorizontalDivider(color = colors.outlineVariant)
+            ratingCounts(snapshot, fourRatingsEnabled).chunked(2).forEach { ratings ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ratings.forEach { (label, count) ->
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                count.toString(),
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(label, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                 }
             }
         }
     }
+
     snapshot.nextRepeatAt?.let {
-        Text(nextRepeatLabel(it), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+        Text(
+            nextRepeatLabel(it),
+            color = colors.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center
+        )
     }
-    if (snapshot.canUndo) {
-        OutlinedButton(onClick = onUndo, modifier = Modifier.fillMaxWidth()) { Text("Undo last grade") }
-    }
-    Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) {
-        Text("Back to library")
+    SessionAction("Back to library", onDone)
+    if (snapshot.canUndo) TextButton(onClick = onUndo) { Text("Undo last grade") }
+}
+
+@Composable
+private fun SessionIcon(icon: ImageVector) {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier.size(56.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(28.dp))
+        }
     }
 }
+
+private fun ratingCounts(snapshot: SessionSnapshot, fourRatingsEnabled: Boolean): List<Pair<String, Int>> =
+    buildList {
+        add("Good" to snapshot.good)
+        add("Again" to snapshot.again)
+        if (fourRatingsEnabled || snapshot.hard > 0 || snapshot.easy > 0) {
+            add("Hard" to snapshot.hard)
+            add("Easy" to snapshot.easy)
+        }
+    }
 
 @Composable
 internal fun nextRepeatLabel(timestamp: Long): String {
@@ -453,12 +587,4 @@ internal fun nextRepeatLabel(timestamp: Long): String {
     val date = Date(timestamp)
     return "Next scheduled repeat · ${DateFormat.getMediumDateFormat(context).format(date)} " +
         DateFormat.getTimeFormat(context).format(date)
-}
-
-@Composable
-private fun FinishStat(label: String, value: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text(label, style = MaterialTheme.typography.labelMedium)
-    }
 }
