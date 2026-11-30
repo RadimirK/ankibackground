@@ -1,117 +1,50 @@
 # Anki Background
 
-Android-приложение для повторения карточек Anki **на слух с выключенным экраном**. Поддерживаются модели карточек DE1K и MvJ Listening. В одном совместимом архиве может быть несколько колод. В DE1K вопрос звучит по-немецки, а ответ содержит английские значения. В MvJ Kaishi 1.5 вопрос и пример звучат по-японски, а объяснение по-английски. Оценки Again и Good планируются через FSRS-6. В настройках можно дополнительно включить Hard и Easy.
+[![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](app/build.gradle.kts)
+[![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white)](app/src/main/java/com/ankibackground)
 
-## Состав проекта
+An Android app for reviewing Anki cards by ear. Listen to a prompt, reveal the answer, then grade it with the volume buttons while your screen stays off. FSRS-6 schedules the next review.
 
-- `app/src/main/java/.../importer` — чтение `.apkg` (SQLite + `media`), извлечение звука, идемпотентный импорт.
-- `.../audio` — извлечённые файлы, офлайн-синтез ответов через Android `TextToSpeech`, кеш по тексту/языку/голосу/скорости, воспроизведение через Media3 ExoPlayer.
-- `.../srs` — FSRS-6 (`io.github.open-spaced-repetition:fsrs:1.0.0`, настраиваемое целевое удержание, fuzzing выключен), очередь и локальная учебная дата.
-- `.../session` — `SessionEngine` (единая машина состояний), foreground-сервис `mediaPlayback`, уведомление, работа с фокусом звука и гарнитурой.
-- `.../accessibility` — фильтр физических клавиш громкости (только во время занятия, без чтения экрана).
-- `.../ui` — Compose-экраны Library / Session / Settings.
+[Руководство на русском](docs/guide.md) · [Report an issue](https://github.com/RadimirK/ankibackground/issues)
 
-## Сборка
+## Features
 
-Нужны JDK 17+ (проверено на JDK 21) и Android SDK Platform 35.
+- Use the volume buttons to reveal, grade, or replay a card. Short presses and long presses can be mapped separately.
+- Study offline with deck recordings or speech generated on your device. Start as soon as the first eligible card is ready.
+- Set daily limits, FSRS parameters, learning steps, and audio field order for each deck.
+- Import existing review history from compatible Anki exports. Back up decks, schedules, settings, and audio to a ZIP file.
 
-```bash
-export JAVA_HOME=$HOME/opt/jdk21          # или путь к вашему JDK 17/21
-export ANDROID_HOME=$HOME/android-sdk     # или путь к вашему Android SDK
-./gradlew :app:assembleDebug
+## Supported decks
+
+The importer supports these note types. Bring your own `.apkg` export.
+
+| Deck | Prompt | Answer |
+| --- | --- | --- |
+| DE1K v1.0.1 | German word | English definitions, then a German example |
+| MvJ Kaishi 1.5 (MvJ Listening) | Japanese word and example | Recorded English explanation |
+
+If your export contains only `collection.anki21b`, export it again with Anki’s older-version compatibility option enabled.
+
+## Getting started
+
+With JDK 17 or 21, Android SDK Platform 35, and a connected Android 8.0+ device with USB debugging enabled:
+
+```sh
+git clone https://github.com/RadimirK/ankibackground.git
+cd ankibackground
+./gradlew :app:installDebug
 ```
 
-Файл `local.properties` с жёстко заданным путем в репозиторий не входит: путь к SDK задаётся через `ANDROID_HOME` (при желании создайте `local.properties` с `sdk.dir=...`).
+1. Open the app and tap **Choose .apkg file** to import a supported deck.
+2. **Kaishi** comes with recorded audio. For **DE1K**, install an offline English voice in Android’s text-to-speech settings, then tap **Check voices** and **Prepare offline audio** in the app.
+3. Tap **Start session**. For screen-off controls, enable **Use volume keys during sessions** in Settings and grant the accessibility permission. By default, volume up reveals the answer or grades it **Good**, volume down grades it **Again**, and holding either button replays the audio.
 
-Готовый APK лежит в `dist/AnkiBackground-1.0.7-debug.apk`. Он подписан отладочным ключом и пригоден для установки через `adb install -r` или боковую загрузку. Для публикации сгенерируйте собственный release-ключ.
+## Development
 
-Установка:
+The app uses Kotlin, Jetpack Compose, Room, and Media3. Run the unit tests and build a debug APK with the Gradle wrapper:
 
-```bash
-adb install -r dist/AnkiBackground-1.0.7-debug.apk
+```sh
+./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-## Первый запуск
-
-1. **Импорт.** В Library нажмите «Choose .apkg file» и выберите `DE1K v1.0.1.apkg` или `MvJ Kaishi 1.5.apkg`. После импорта активной становится загруженная колода. Кнопка «Switch deck» переключает между импортированными колодами. Если Kaishi уже загружалась в версии 1.0.2 или раньше, повторно выберите тот же файл, чтобы обновить поля и аудио с сохранением оценок.
-2. **MvJ Kaishi.** Все 1 500 карточек содержат готовую озвучку вопроса и объяснения. Занятие можно запустить сразу после импорта. На стороне вопроса звучат слово и, если включены примеры, предложение. У карточки «失礼します» запись предложения служит вопросом при любой настройке примеров. На стороне ответа звучит английское объяснение и открывается текст карточки.
-
-Для DE1K установите в системных настройках синтеза речи локальный английский голос и нажмите «Check voices» в Settings. Для карточек DE1K без записи слова или примера также нужен локальный немецкий голос.
-
-3. **Подготовка звука DE1K.** Нажмите «Prepare offline audio». Синтезируются английские значения, обе фразы окончания занятия и при необходимости недостающий немецкий звук. Кеш хранится в `filesDir/tts/<sha256>.wav`, ключ включает текст, язык, голос и скорость. После фраз завершения сначала готовятся карточки, срок повторения которых уже наступил, затем новые по порядку колоды, затем будущие повторения. В Library и Settings кнопка «Pause audio preparation» ставит подготовку на паузу после текущего фрагмента. «Continue audio preparation» продолжает её с сохранённых файлов. Кнопка «Start session» доступна, как только готова первая карточка на сегодня. Подготовка остальных может продолжаться во время занятия. Дневной лимит новых карточек учитывается.
-4. **Клавиши громкости.** В Settings включите переключатель «Use volume keys during sessions» и в открывшихся системных настройках доступности включите **«Anki Background volume keys»**. Служба запрашивает только фильтрацию клавиш (`flagRequestFilterKeyEvents`) и **не** запрашивает чтение содержимого экрана. Вне занятия события громкости проходят в систему без изменений.
-
-## Настройки колоды
-
-Импортируйте нужные архивы и выберите активную колоду через Switch deck в библиотеке или настройках. При первом импорте приложение читает дневной лимит из пресета архива. Для DE1K это 10 новых карточек, для MvJ Kaishi — 20. При повторном импорте сохраняется выбранный пользователем лимит. Дневной лимит новых карточек, целевое удержание FSRS и порядок воспроизведения полей задаются отдельно для выбранной колоды. Новые оценки используют стандартные коэффициенты FSRS-6 из Anki 26.09.4 либо сохранённые коэффициенты колоды. Изменения расписания применяются при следующих оценках. В «FSRS-6 weights» можно вставить 21 коэффициент FSRS-6 или вернуть стандартные значения. В «Playback order» стрелки меняют порядок слова, объяснения и примера, а кнопка со встречными стрелками переносит поле между вопросом и ответом. Нажмите «Save custom order», чтобы применить выбор. «Restore default» возвращает исходный порядок и снова учитывает общий переключатель примеров.
-
-В разделе **Learning steps and queue** длительность шагов вводится в минутах через пробел (можно использовать десятичную дробь). Пустой список отключает соответствующие шаги. Для каждой колоды отдельно задаются окно досрочного повтора и порядок новых карточек. Значение окна 0 сохраняет полное время ожидания. При импорте приложение читает шаги из пресета исходной колоды.
-
-## Перенос и восстановление
-
-При первом импорте совместимого архива с данными расписания переносятся сроки, состояние обучения, приостановленные карточки и имеющиеся записи оценок. Для архивов с прежним алгоритмом SM-2 параметры памяти FSRS оцениваются по исходному интервалу и коэффициенту лёгкости. Если Anki экспортировал колоду без расписания, карточки будут новыми. Для современных архивов только с базой `collection.anki21b` выберите в Anki совместимость со старыми версиями при экспорте.
-
-Для переноса между телефонами откройте **Settings → Backup and restore → Export backup**. В ZIP войдут колоды, настройки, расписание, история оценок и исходные записи. Переключатель **Include generated speech** также включает синтезированные файлы. На втором телефоне выберите **Restore backup** и подтвердите замену локальных учебных данных. При экспорте и восстановлении завершите занятие и поставьте подготовку звука на паузу.
-
-## Занятие
-
-На стороне ответа кнопки оценок показывают рассчитанный интервал. Последнюю оценку можно отменить и ответить заново, в том числе из результата только что завершённого занятия.
-
-Короткие нажатия по умолчанию:
-
-| Ситуация | ↑ громкости | ↓ громкости |
-|---|---|---|
-| Вопрос | остановить вопрос, открыть ответ | оставить вопрос открытым, без оценки |
-| Ответ | Good, следующая карточка | Again, следующая карточка |
-| Пауза | продолжить с начала текущей стороны | — |
-
-По умолчанию удержание любой кнопки громкости повторяет звук текущей стороны. В Settings можно отдельно назначить действие на короткое нажатие и удержание каждой кнопки. Again соответствует оценке «забыл».
-
-Дополнительно: Replay, Reveal, Pause, Finish и кнопки оценок на экране; в уведомлении — Reveal/Good/Again/Resume, Pause и Finish; у гарнитуры — Play=Reveal/Resume, Next=Good, Previous=Again, Pause=пауза. Окончание звука **не** запускает оценку по таймеру — приложение ждёт действия пользователя.
-
-После снятия аудиофокуса звонком, отключения гарнитуры или паузы текущая сторона сохраняется в Room и воспроизводится с начала после явного Resume. Учебный день меняется в 04:00 по местному времени. При стандартном порядке сначала звучат карточки, для которых наступил очередной шаг обучения или повторения, затем новые в пределах дневного лимита колоды. Если других заданий нет, можно сразу пройти ближайший шаг обучения в пределах выбранного окна (по умолчанию 20 минут). Междневные повторения доступны с начала назначенного учебного дня. Лимит засчитывает новые карточки после выставленной оценки: незавершённая карточка не «сгорает».
-
-Сервис — `MediaSessionService` с типом `mediaPlayback`. Закрытие экрана занятия, поворот и сворачивание приложения не прерывают его. После окончания сервис снимает уведомление, а клавиши снова регулируют громкость. Если фраза завершения подготовлена, приложение произносит её.
-
-## Проверки
-
-Быстрые тесты (фиксированное время, детерминированные значения FSRS, очередь, клавиши, дубликаты команд, машина состояний):
-
-```bash
-./gradlew :app:testDebugUnitTest
-```
-
-Переход от Good к следующей карточке можно измерить отдельно. Тест использует колоду на 1 500 карточек, повторяет замер с отсутствующими записями у первых 100 кандидатов и выводит время, количество SQL-команд и проверок готовности аудио.
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*SessionQueueBenchmarkTest' --rerun-tasks --info
-```
-
-Проверка импорта обоих реальных архивов из корня проекта:
-
-```bash
-./gradlew :app:testDebugUnitTest -PapkgTest=true \
-  --tests '*ApkgImportRobolectricTest'
-```
-
-Эталонный тест планировщика воспроизводит цепочку оценок и просроченное повторение из `test_next_states` версии fsrs-rs, используемой Anki 26.09.4. Сравниваются устойчивость, сложность и соответствующий день следующего показа с отключённым случайным разбросом. Отдельно проверяются граница учебного дня, пользовательские шаги и пустой список шагов. [Исходный эталон FSRS](https://github.com/open-spaced-repetition/fsrs-rs/blob/v6.6.2/src/inference.rs#L1392-L1449)
-
-Тесты проверяют порядок и повторный импорт 1 000 карточек DE1K и 1 500 карточек MvJ Kaishi, сохранение расписания и воспроизведение записей на соответствующих сторонах карточки.
-
-Инструментальные тесты для устройства (проверяют транзакции Room и реальный импорт через `Uri`):
-
-```bash
-adb push "DE1K v1.0.1.apkg" /sdcard/Download/DE1K.apkg
-./gradlew :app:connectedDebugAndroidTest \
-  -Pandroid.testInstrumentationRunnerArguments.apkgPath=/sdcard/Download/DE1K.apkg
-```
-
-### Проверка на физическом телефоне
-
-Для версии 1.0.6 подготовлен [протокол проверки на телефоне](docs/device-tests-1.0.6.md). Он охватывает боковые кнопки на заблокированном экране, потерю аудиофокуса и восстановление после остановки процесса. В среде сборки телефон недоступен.
-
-## Известные ограничения
-
-- Работа клавиш при погашенном экране проверяется только на конкретном телефоне; эмулятор и JVM-тесты не могут её подтвердить. При несовместимости используйте уведомление или гарнитуру.
-- Подготовка 1 000 ответов — длительная операция; держите приложение открытым до завершения. Прерванную подготовку можно продолжить.
-- APK собран в debug-конфигурации (debug-подпись, включена отладка). Для распространения соберите release с собственным keystore.
+APK output: `app/build/outputs/apk/debug/app-debug.apk`. For more checks, see the [import and queue tests](docs/guide.md#проверки) and the [device testing guide](docs/device-tests-1.0.6.md) (both in Russian).
