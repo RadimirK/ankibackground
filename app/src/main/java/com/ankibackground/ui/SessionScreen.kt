@@ -2,6 +2,9 @@ package com.ankibackground.ui
 
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,13 +45,18 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -57,6 +65,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankibackground.data.Side
@@ -75,19 +84,19 @@ fun SessionScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit
 ) {
-    val snapshot by viewModel.session.collectAsStateWithLifecycle()
+    val sessionState = viewModel.session.collectAsStateWithLifecycle()
+    val snapshot = sessionState.value
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val keyServiceEnabled = volumeKeyServiceEnabled()
-    val keyHints = if (settings.sideButtonsEnabled && keyServiceEnabled) {
-        settings.volumeKeys.hintsFor(snapshot.phase, settings.fourRatingsEnabled)
-    } else {
-        emptyList()
+    val keyBindings = settings.volumeKeys.takeIf { settings.sideButtonsEnabled && keyServiceEnabled }
+    val fourRatingsEnabled = settings.fourRatingsEnabled
+    val keyHints = remember(keyBindings, snapshot.phase, fourRatingsEnabled) {
+        keyBindings?.hintsFor(snapshot.phase, fourRatingsEnabled).orEmpty()
     }
-    val renderedSnapshot = snapshot
     var finishTarget by remember { mutableStateOf<SessionSnapshot?>(null) }
 
     val leaveSession = {
-        if (snapshot.phase == Phase.FINISHED) viewModel.dismissResult()
+        if (sessionState.value.phase == Phase.FINISHED) viewModel.dismissResult()
         onBack()
     }
     BackHandler(onBack = leaveSession)
@@ -105,19 +114,19 @@ fun SessionScreen(
                     }
                 },
                 actions = {
-                    if (renderedSnapshot.active) {
+                    if (snapshot.active) {
                         IconButton(onClick = {
-                            val action = if (renderedSnapshot.paused) SessionControl.RESUME
+                            val action = if (snapshot.paused) SessionControl.RESUME
                             else SessionControl.PAUSE
-                            viewModel.control(renderedSnapshot, action)
+                            viewModel.control(snapshot, action)
                         }) {
                             Icon(
-                                if (renderedSnapshot.paused) Icons.Outlined.PlayArrow
+                                if (snapshot.paused) Icons.Outlined.PlayArrow
                                 else Icons.Outlined.Pause,
-                                contentDescription = if (renderedSnapshot.paused) "Resume" else "Pause"
+                                contentDescription = if (snapshot.paused) "Resume" else "Pause"
                             )
                         }
-                        IconButton(onClick = { finishTarget = renderedSnapshot }) {
+                        IconButton(onClick = { finishTarget = snapshot }) {
                             Icon(Icons.Outlined.Stop, contentDescription = "Finish session")
                         }
                     }
@@ -142,19 +151,19 @@ fun SessionScreen(
                 when (snapshot.phase) {
                     Phase.FINISHED -> FinishedContent(
                         snapshot = snapshot,
-                        fourRatingsEnabled = settings.fourRatingsEnabled,
-                        onUndo = { viewModel.undoGrade(renderedSnapshot) },
+                        fourRatingsEnabled = fourRatingsEnabled,
+                        onUndo = { viewModel.undoGrade(snapshot) },
                         onDone = leaveSession
                     )
                     Phase.IDLE -> IdleContent(onStart = viewModel::startSession)
                     else -> ActiveContent(
                         snapshot = snapshot,
-                        fourRatingsEnabled = settings.fourRatingsEnabled,
+                        fourRatingsEnabled = fourRatingsEnabled,
                         keyHints = keyHints,
-                        onReveal = { viewModel.control(renderedSnapshot, SessionControl.REVEAL) },
-                        onGrade = { viewModel.grade(renderedSnapshot, it) },
-                        onUndo = { viewModel.undoGrade(renderedSnapshot) },
-                        onResume = { viewModel.control(renderedSnapshot, SessionControl.RESUME) },
+                        onReveal = { viewModel.control(snapshot, SessionControl.REVEAL) },
+                        onGrade = { viewModel.grade(snapshot, it) },
+                        onUndo = { viewModel.undoGrade(snapshot) },
+                        onResume = { viewModel.control(snapshot, SessionControl.RESUME) },
                         onReplay = viewModel::replay
                     )
                 }
@@ -193,6 +202,7 @@ private fun ActiveContent(
 ) {
     val colors = MaterialTheme.colorScheme
     val isPaused = snapshot.phase == Phase.PAUSED
+    val ratingRows = remember(fourRatingsEnabled) { sessionRatings(fourRatingsEnabled).chunked(2) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -251,7 +261,7 @@ private fun ActiveContent(
                     style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.semantics { heading() }
                 )
-                sessionRatings(fourRatingsEnabled).chunked(2).forEach { ratings ->
+                ratingRows.forEach { ratings ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         ratings.forEach { rating ->
                             GradeButton(
@@ -281,8 +291,11 @@ private fun ActiveContent(
     }
 
     if (snapshot.reviewed > 0) {
+        val ratingSummary = remember(snapshot.good, snapshot.again, snapshot.hard, snapshot.easy, fourRatingsEnabled) {
+            ratingCounts(snapshot, fourRatingsEnabled).joinToString("  ·  ") { (label, count) -> "$label $count" }
+        }
         Text(
-            ratingCounts(snapshot, fourRatingsEnabled).joinToString("  ·  ") { (label, count) -> "$label $count" },
+            ratingSummary,
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
             textAlign = TextAlign.Center
@@ -291,13 +304,52 @@ private fun ActiveContent(
     if (keyHints.isNotEmpty()) KeyHints(keyHints)
 }
 
+private class DisplayedStudyCard(var presentationId: String?, var side: Side)
+
+private enum class StudyCardEntrance(val offset: Dp, val startAlpha: Float, val durationMillis: Int) {
+    REVEAL(6.dp, 0.84f, 160),
+    ADVANCE(12.dp, 0.72f, 200)
+}
+
+@Composable
+private fun studyCardEntrance(presentationId: String?, side: Side, phase: Phase): Modifier {
+    val displayed = remember { DisplayedStudyCard(presentationId, side) }
+    val entrance = remember(presentationId, side, phase) {
+        when {
+            presentationId == null -> null
+            phase == Phase.QUESTION && displayed.presentationId != presentationId -> StudyCardEntrance.ADVANCE
+            phase == Phase.ANSWER && displayed.presentationId == presentationId && displayed.side == Side.QUESTION ->
+                StudyCardEntrance.REVEAL
+            else -> null
+        }
+    }
+    SideEffect {
+        displayed.presentationId = presentationId
+        displayed.side = side
+    }
+    if (entrance == null) return Modifier
+
+    // Apply the entrance only to the current card and keep per-frame reads in the layer.
+    val progress = remember(presentationId, entrance) { Animatable(0f) }
+    val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]
+    LaunchedEffect(progress) {
+        progress.animateTo(1f, tween(entrance.durationMillis, easing = LinearOutSlowInEasing))
+    }
+    return Modifier.graphicsLayer {
+        val remaining = if (motionScale?.scaleFactor == 0f) 0f else 1f - progress.value
+        alpha = 1f - (1f - entrance.startAlpha) * remaining
+        translationY = entrance.offset.toPx() * remaining
+    }
+}
+
 @Composable
 private fun StudyCard(snapshot: SessionSnapshot) {
     val colors = MaterialTheme.colorScheme
     val isAnswer = snapshot.side == Side.ANSWER
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth()
+            .then(studyCardEntrance(snapshot.presentationId, snapshot.side, snapshot.phase)),
         shape = MaterialTheme.shapes.large,
         color = colors.surfaceContainerLowest,
         border = BorderStroke(1.dp, colors.outlineVariant)
@@ -336,8 +388,9 @@ private fun StudyCard(snapshot: SessionSnapshot) {
                     )
                 }
                 if (snapshot.forms.isNotEmpty()) {
+                    val forms = remember(snapshot.forms) { snapshot.forms.joinToString(" · ") }
                     Text(
-                        snapshot.forms.joinToString(" · "),
+                        forms,
                         style = MaterialTheme.typography.bodyLarge,
                         color = colors.onSurfaceVariant,
                         textAlign = TextAlign.Center

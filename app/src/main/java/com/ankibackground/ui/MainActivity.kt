@@ -11,10 +11,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -53,13 +56,19 @@ class MainActivity : ComponentActivity() {
 private fun AppRoot(onFirstStudy: () -> Unit) {
     val viewModel: AppViewModel = viewModel()
     val navController = rememberNavController()
+    val forward = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
 
     NavHost(
         navController = navController,
         startDestination = "library",
         modifier = Modifier.background(MaterialTheme.colorScheme.background),
-        enterTransition = { fadeIn(tween(durationMillis = 120, delayMillis = 70)) },
-        exitTransition = { fadeOut(tween(durationMillis = 70)) }
+        enterTransition = {
+            fadeIn(tween(160)) + slideInHorizontally(tween(200)) { width -> forward * width / 16 }
+        },
+        exitTransition = { fadeOut(tween(140)) },
+        popEnterTransition = {
+            fadeIn(tween(160)) + slideInHorizontally(tween(200)) { width -> -forward * width / 16 }
+        }
     ) {
         composable("library") {
             LibraryScreen(

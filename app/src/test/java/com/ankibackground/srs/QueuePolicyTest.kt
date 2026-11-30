@@ -7,6 +7,9 @@ import com.ankibackground.data.CardEntity
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ReviewEntity
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -135,6 +138,34 @@ class QueuePolicyTest {
         assertEquals(2L, next?.id)
         assertEquals(1, counts.preparedDue)
         assertEquals(2, counts.prepared)
+    }
+
+    @Test
+    fun reviewCountChangesDoNotRescanAudioFiles() = runBlocking {
+        val cards = db.cardDao()
+        cards.insert(card(1))
+        val checks = AtomicInteger()
+        val updates = QueuePolicy.observeStudyCounts(cards, now, signature, deckId = 1) {
+            checks.incrementAndGet()
+            true
+        }.produceIn(this)
+        try {
+            withTimeout(5_000) {
+                assertEquals(1, updates.receive().preparedNew)
+                val initialChecks = checks.get()
+                db.reviewDao().insert(ReviewEntity("grade", 1, "guid:1", now, now, 3, true, today,
+                    0, 1, null, 2.0, null, 4.0, now, tomorrow))
+                while (updates.receive().introducedToday != 1) { /* wait for Room invalidation */ }
+                assertEquals(initialChecks, checks.get())
+
+                cards.insert(card(2))
+                while (updates.receive().preparedNew != 2) { /* wait for both queries */ }
+                assertTrue(checks.get() > initialChecks)
+            }
+        } finally {
+            updates.cancel()
+        }
+        Unit
     }
 
     @Test

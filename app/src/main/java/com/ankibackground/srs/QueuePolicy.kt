@@ -9,6 +9,7 @@ import com.ankibackground.data.StudyCounts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
 import java.time.ZoneId
 
@@ -144,15 +145,24 @@ object QueuePolicy {
         val candidates = cards.observeAudioCandidates(
             deckId, now, day.start, day.nextStart, day.learnAheadLimit, audioSignature
         )
-        return combine(counts, candidates) { totals, eligible ->
-            val prepared = eligible.filter { usableAudio(it.card) }
-            totals.copy(
-                prepared = prepared.size,
-                preparedDue = prepared.count { it.dueNow || it.learnAhead },
-                preparedNew = prepared.count { it.card.isNew && !it.card.suspended }
-            )
+        val readiness = candidates.map { eligible ->
+            var ready = 0
+            var due = 0
+            var new = 0
+            for (candidate in eligible) {
+                if (!usableAudio(candidate.card)) continue
+                ready++
+                if (candidate.dueNow || candidate.learnAhead) due++
+                if (candidate.card.isNew && !candidate.card.suspended) new++
+            }
+            AudioCounts(ready, due, new)
         }.flowOn(Dispatchers.IO)
+        return combine(counts, readiness) { totals, audio ->
+            totals.copy(prepared = audio.ready, preparedDue = audio.due, preparedNew = audio.new)
+        }
     }
+
+    private data class AudioCounts(val ready: Int, val due: Int, val new: Int)
 
     fun remainingNew(dailyNewLimit: Int, introducedToday: Int): Int =
         (dailyNewLimit - introducedToday).coerceAtLeast(0)

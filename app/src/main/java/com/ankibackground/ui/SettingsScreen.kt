@@ -3,6 +3,11 @@ package com.ankibackground.ui
 import android.content.Intent
 import android.media.AudioManager
 import android.provider.Settings
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,7 +28,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Accessibility
 import androidx.compose.material.icons.outlined.Book
-import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Info
@@ -52,17 +56,21 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -75,6 +83,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankibackground.audio.PrepProgress
 import com.ankibackground.audio.TtsState
 import com.ankibackground.data.AppSettings
+import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.VolumeKeyAction
 import com.ankibackground.data.VolumeKeyGesture
 import kotlin.math.roundToInt
@@ -82,11 +91,16 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val prep by viewModel.prepProgress.collectAsStateWithLifecycle()
-    val library by viewModel.library.collectAsStateWithLifecycle()
-    val decks by viewModel.decks.collectAsStateWithLifecycle(initialValue = emptyList())
-    val deck = library.deck
+    val settings = viewModel.settings.collectAsStateWithLifecycle()
+    val prep = viewModel.prepProgress.collectAsStateWithLifecycle()
+    val library = viewModel.library.collectAsStateWithLifecycle()
+    val decks = viewModel.decks.collectAsStateWithLifecycle(initialValue = emptyList())
+    val activeDeck = remember(library) {
+        derivedStateOf(structuralEqualityPolicy()) { library.value.deck }
+    }
+    val showActiveDeck by remember(activeDeck, decks) {
+        derivedStateOf(structuralEqualityPolicy()) { activeDeck.value != null || decks.value.size > 1 }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -119,41 +133,13 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                 contentPadding = PaddingValues(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (deck != null || decks.size > 1) {
+                if (showActiveDeck) {
                     item(key = "active-deck") {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            shape = MaterialTheme.shapes.large
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Icon(Icons.Outlined.Style, contentDescription = null)
-                                    Column(Modifier.weight(1f)) {
-                                        Text("Active deck", style = MaterialTheme.typography.labelMedium)
-                                        deck?.let { Text(it.name, style = MaterialTheme.typography.titleLarge) }
-                                    }
-                                }
-                                if (decks.size > 1) {
-                                    DeckSelector(
-                                        decks = decks,
-                                        activeDeckId = deck?.id,
-                                        enabled = !library.sessionActive && !library.importing && !prep.status.working,
-                                        onSelect = { viewModel.selectDeck(it) }
-                                    )
-                                }
-                            }
-                        }
+                        ActiveDeckSettings(viewModel, activeDeck.value, decks.value, library, prep)
                     }
                 }
                 item(key = "study") {
+                    val deck = activeDeck.value
                     SettingsSection(
                         title = "Study",
                         summary = if (deck == null) "Review ratings" else "New cards, retention and review ratings",
@@ -164,7 +150,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                             SettingsLabel("Deck schedule")
                             DeckStudySettings(
                                 deck = deck,
-                                defaultNewLimit = settings.dailyNewLimit,
+                                defaultNewLimit = settings.value.dailyNewLimit,
                                 onSaveStudySettings = { limit, retention ->
                                     viewModel.setStudySettings(deck.id, limit, retention)
                                 }
@@ -174,7 +160,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         SettingToggle(
                             title = "Enable Hard and Easy",
                             summary = "Add two grades to the answer screen and the volume-key choices.",
-                            checked = settings.fourRatingsEnabled,
+                            checked = settings.value.fourRatingsEnabled,
                             onCheckedChange = viewModel::setFourRatingsEnabled
                         )
                         if (deck != null) {
@@ -196,7 +182,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         summary = "Pronunciation, playback and offline audio",
                         icon = Icons.Outlined.Headphones
                     ) {
-                        AudioSettings(viewModel, settings, library, prep)
+                        AudioSettings(viewModel, settings, activeDeck, library, prep)
                     }
                 }
                 item(key = "volume-keys") {
@@ -205,7 +191,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         summary = "Control a session with your phone’s buttons",
                         icon = Icons.Outlined.VolumeUp
                     ) {
-                        HardwareKeySettings(viewModel, settings)
+                        HardwareKeySettings(viewModel, settings.value)
                     }
                 }
                 item(key = "backup") {
@@ -237,47 +223,71 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-private fun AudioSettings(viewModel: AppViewModel, settings: AppSettings, library: LibraryUi, prep: PrepProgress) {
-    val tts by viewModel.ttsState.collectAsStateWithLifecycle()
-    val voiceCheckStatus by viewModel.voiceCheckStatus.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    var rate by remember { mutableFloatStateOf(settings.ttsRate) }
-    LaunchedEffect(settings.ttsRate) { rate = settings.ttsRate }
-    val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
-    val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
-    var volume by remember { mutableFloatStateOf(settings.volumePercent.toFloat()) }
-    LaunchedEffect(settings.volumePercent) { volume = settings.volumePercent.toFloat() }
+private fun ActiveDeckSettings(
+    viewModel: AppViewModel,
+    deck: DeckEntity?,
+    decks: List<DeckEntity>,
+    library: State<LibraryUi>,
+    prep: State<PrepProgress>
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        shape = MaterialTheme.shapes.large
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(Icons.Outlined.Style, contentDescription = null)
+                Column(Modifier.weight(1f)) {
+                    Text("Active deck", style = MaterialTheme.typography.labelMedium)
+                    deck?.let { Text(it.name, style = MaterialTheme.typography.titleLarge) }
+                }
+            }
+            if (decks.size > 1) {
+                val selectionEnabled by remember(library, prep) {
+                    derivedStateOf(structuralEqualityPolicy()) {
+                        !library.value.sessionActive && !library.value.importing && !prep.value.status.working
+                    }
+                }
+                DeckSelector(
+                    decks = decks,
+                    activeDeckId = deck?.id,
+                    enabled = selectionEnabled,
+                    onSelect = { viewModel.selectDeck(it) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioSettings(
+    viewModel: AppViewModel,
+    settings: State<AppSettings>,
+    activeDeck: State<DeckEntity?>,
+    library: State<LibraryUi>,
+    prep: State<PrepProgress>
+) {
+    val audioSettings = settings.value
 
     SettingToggle(
         title = "Play example sentences by default",
         summary = "Applies to decks using their default playback order.",
-        checked = settings.playExamples,
+        checked = audioSettings.playExamples,
         onCheckedChange = viewModel::setPlayExamples
     )
     SettingsDivider()
-    VoiceSettings(tts, voiceCheckStatus, viewModel::setTtsVoice, viewModel::refreshTts)
+    VoiceSettings(viewModel)
 
-    SettingsLabel("Speech rate · ${"%.2f".format(rate)}×")
-    Slider(
-        value = rate,
-        onValueChange = { rate = it },
-        onValueChangeFinished = { viewModel.setTtsRate(rate) },
-        modifier = Modifier.semantics { contentDescription = "Speech rate" },
-        valueRange = 0.5f..2.0f,
-        steps = 14
-    )
-    SettingsLabel("Media volume before session · ${volume.roundToInt()}%")
-    Slider(
-        value = volume,
-        onValueChange = {
-            volume = it
-            val index = (maxVolume * (it / 100f)).toInt().coerceIn(0, maxVolume)
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
-        },
-        onValueChangeFinished = { viewModel.setVolumePercent(volume.roundToInt()) },
-        modifier = Modifier.semantics { contentDescription = "Media volume before session" },
-        valueRange = 0f..100f
-    )
+    SpeechRateSetting(audioSettings.ttsRate, viewModel::setTtsRate)
+    MediaVolumeSetting(audioSettings.volumePercent, viewModel::setVolumePercent)
 
     SettingsDivider()
     SettingsLabel("Offline audio")
@@ -288,33 +298,85 @@ private fun AudioSettings(viewModel: AppViewModel, settings: AppSettings, librar
         onPause = viewModel::pauseAudioPreparation,
         onRetryFailed = viewModel::retryFailedAudio
     )
-    library.deck?.let { deck ->
+    DeckPlaybackOrderSettings(viewModel, activeDeck, library)
+    SettingsDetails("Audio storage") { AudioStorageControls(viewModel, library.value, prep.value) }
+}
+
+@Composable
+private fun SpeechRateSetting(savedRate: Float, onSaveRate: (Float) -> Unit) {
+    var rate by remember(savedRate) { mutableFloatStateOf(savedRate) }
+    SettingsLabel("Speech rate · ${"%.2f".format(rate)}×")
+    Slider(
+        value = rate,
+        onValueChange = { rate = it },
+        onValueChangeFinished = { onSaveRate(rate) },
+        modifier = Modifier.semantics { contentDescription = "Speech rate" },
+        valueRange = 0.5f..2.0f,
+        steps = 14
+    )
+}
+
+@Composable
+private fun MediaVolumeSetting(savedVolume: Int, onSaveVolume: (Int) -> Unit) {
+    val context = LocalContext.current
+    val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
+    val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
+    var volume by remember(savedVolume) { mutableFloatStateOf(savedVolume.toFloat()) }
+    var appliedIndex by remember(audioManager) { mutableIntStateOf(-1) }
+    SettingsLabel("Media volume before session · ${volume.roundToInt()}%")
+    Slider(
+        value = volume,
+        onValueChange = {
+            volume = it
+            val index = (maxVolume * (it / 100f)).toInt().coerceIn(0, maxVolume)
+            if (index != appliedIndex) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
+                appliedIndex = index
+            }
+        },
+        onValueChangeFinished = {
+            appliedIndex = -1
+            onSaveVolume(volume.roundToInt())
+        },
+        modifier = Modifier.semantics { contentDescription = "Media volume before session" },
+        valueRange = 0f..100f
+    )
+}
+
+@Composable
+private fun DeckPlaybackOrderSettings(
+    viewModel: AppViewModel,
+    activeDeck: State<DeckEntity?>,
+    library: State<LibraryUi>
+) {
+    activeDeck.value?.let { deck ->
         key(deck.id) {
-            val sourceLanguage by remember { viewModel.observeDeckSourceLanguage(deck.id) }
+            val sourceLanguage by remember(viewModel, deck.id) { viewModel.observeDeckSourceLanguage(deck.id) }
                 .collectAsStateWithLifecycle(null)
             if (sourceLanguage != null) {
                 SettingsDetails("Deck playback order") {
+                    val enabled by remember(library) {
+                        derivedStateOf(structuralEqualityPolicy()) {
+                            !library.value.importing && !library.value.sessionActive
+                        }
+                    }
                     PlaybackOrderSettings(
                         deck = deck,
                         sourceLanguage = sourceLanguage,
-                        enabled = !library.importing && !library.sessionActive,
+                        enabled = enabled,
                         onApply = { viewModel.setPlaybackOrder(deck.id, it) }
                     )
                 }
             }
         }
     }
-    SettingsDetails("Audio storage") { AudioStorageControls(viewModel, library, prep) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun VoiceSettings(
-    tts: TtsState,
-    voiceCheckStatus: VoiceCheckStatus,
-    onSelectVoice: (String) -> Unit,
-    onRefreshVoices: () -> Unit
-) {
+private fun VoiceSettings(viewModel: AppViewModel) {
+    val tts = viewModel.ttsState.collectAsStateWithLifecycle().value
+    val voiceCheckStatus by viewModel.voiceCheckStatus.collectAsStateWithLifecycle()
     SettingsLabel("English text-to-speech")
     val checkingVoices = voiceCheckStatus == VoiceCheckStatus.Checking
     when (tts) {
@@ -337,7 +399,7 @@ private fun VoiceSettings(
                         DropdownMenuItem(
                             text = { Text(voice.label) },
                             onClick = {
-                                onSelectVoice(voice.name)
+                                viewModel.setTtsVoice(voice.name)
                                 expanded = false
                             }
                         )
@@ -354,7 +416,7 @@ private fun VoiceSettings(
         is TtsState.Error -> if (!checkingVoices) SettingsNote(tts.message, error = true)
         TtsState.Initializing -> SettingsNote("Starting text-to-speech…")
     }
-    OutlinedButton(onClick = onRefreshVoices, enabled = !checkingVoices && tts != TtsState.Initializing) {
+    OutlinedButton(onClick = viewModel::refreshTts, enabled = !checkingVoices && tts != TtsState.Initializing) {
         if (checkingVoices) {
             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
             Spacer(Modifier.size(8.dp))
@@ -469,7 +531,6 @@ private fun SettingsSection(
     content: @Composable ColumnScope.() -> Unit
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val savedContent = rememberSaveableStateHolder()
     OutlinedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -497,9 +558,9 @@ private fun SettingsSection(
             }
             DisclosureIcon(expanded)
         }
-        if (expanded) {
-            SettingsDivider()
-            savedContent.SaveableStateProvider(contentKey) {
+        SettingsDisclosureContent(expanded, contentKey) {
+            Column {
+                SettingsDivider()
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -513,7 +574,6 @@ private fun SettingsSection(
 @Composable
 private fun SettingsDetails(title: String, content: @Composable ColumnScope.() -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val savedContent = rememberSaveableStateHolder()
     Column {
         SettingsDivider()
         Row(
@@ -526,13 +586,31 @@ private fun SettingsDetails(title: String, content: @Composable ColumnScope.() -
             Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
             DisclosureIcon(expanded)
         }
-        if (expanded) {
-            savedContent.SaveableStateProvider("details") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
-            }
+        SettingsDisclosureContent(expanded, "details") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
         }
     }
 }
+
+@Composable
+private fun SettingsDisclosureContent(expanded: Boolean, contentKey: Any, content: @Composable () -> Unit) {
+    val savedContent = rememberSaveableStateHolder()
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(
+            animationSpec = tween(SettingsDisclosureDurationMillis),
+            expandFrom = Alignment.Top
+        ),
+        exit = ExitTransition.None
+    ) {
+        // Dispose the controls as soon as the section closes to release focus and dismiss popups.
+        if (expanded) {
+            savedContent.SaveableStateProvider(contentKey, content)
+        }
+    }
+}
+
+private const val SettingsDisclosureDurationMillis = 180
 
 private fun Modifier.disclosure(expanded: Boolean, onClick: () -> Unit): Modifier = this
     .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
@@ -540,9 +618,15 @@ private fun Modifier.disclosure(expanded: Boolean, onClick: () -> Unit): Modifie
 
 @Composable
 private fun DisclosureIcon(expanded: Boolean) {
+    val rotation = animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(SettingsDisclosureDurationMillis),
+        label = "Settings disclosure"
+    )
     Icon(
-        imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+        imageVector = Icons.Outlined.ExpandMore,
         contentDescription = null,
+        modifier = Modifier.graphicsLayer { rotationZ = rotation.value },
         tint = MaterialTheme.colorScheme.onSurfaceVariant
     )
 }

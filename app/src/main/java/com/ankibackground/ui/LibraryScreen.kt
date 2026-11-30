@@ -2,6 +2,7 @@ package com.ankibackground.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -37,7 +38,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -47,10 +47,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -70,9 +73,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankibackground.audio.PrepProgress
 import com.ankibackground.audio.PrepStatus
 import com.ankibackground.audio.TtsState
-import com.ankibackground.importer.ImportProgress
-import com.ankibackground.data.ImportStateEntity
 import com.ankibackground.data.DeckEntity
+import com.ankibackground.data.ImportStateEntity
+import com.ankibackground.importer.ImportProgress
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,11 +85,28 @@ fun LibraryScreen(
     onOpenSettings: () -> Unit,
     onOpenSessionResult: () -> Unit
 ) {
-    val library by viewModel.library.collectAsStateWithLifecycle()
+    val library = viewModel.library.collectAsStateWithLifecycle()
     val decks by viewModel.decks.collectAsStateWithLifecycle(initialValue = emptyList())
-    val importProgress by viewModel.importProgress.collectAsStateWithLifecycle()
-    val prepProgress by viewModel.prepProgress.collectAsStateWithLifecycle()
-    val voiceCheckStatus by viewModel.voiceCheckStatus.collectAsStateWithLifecycle()
+    val importProgress = viewModel.importProgress.collectAsStateWithLifecycle()
+    val prepProgress = viewModel.prepProgress.collectAsStateWithLifecycle()
+    val hasDeck by remember(library) {
+        derivedStateOf(structuralEqualityPolicy()) { library.value.hasDeck }
+    }
+    val showPreparation by remember(library, prepProgress) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val prep = prepProgress.value
+            !library.value.audioReady || prep.status.working || prep.failed > 0 ||
+                prep.status == PrepStatus.PAUSED || prep.errors.isNotEmpty() || prep.message != null
+        }
+    }
+    val preparing by remember(prepProgress) {
+        derivedStateOf(structuralEqualityPolicy()) { prepProgress.value.status.working }
+    }
+    val canSwitch by remember(library, importProgress, prepProgress) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            !library.value.sessionActive && !importProgress.value.running && !preparing
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importDeck(uri)
     }
@@ -115,7 +135,7 @@ fun LibraryScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            item {
+            item(key = "library-heading") {
                 Text(
                     "Library",
                     modifier = Modifier
@@ -125,36 +145,34 @@ fun LibraryScreen(
                     style = MaterialTheme.typography.displaySmall
                 )
             }
-            if (library.hasDeck) {
-                item {
+            if (hasDeck) {
+                item(key = "active-deck") {
                     DeckCard(
-                        library = library,
+                        library = library.value,
                         decks = decks,
-                        canSwitch = !library.sessionActive && !importProgress.running && !prepProgress.status.working,
+                        canSwitch = canSwitch,
                         onSelectDeck = { viewModel.selectDeck(it) },
                         onStartSession = onStartSession,
                         onOpenSessionResult = onOpenSessionResult
                     )
                 }
-                if (!library.audioReady || prepProgress.status.working || prepProgress.failed > 0 ||
-                    prepProgress.status == PrepStatus.PAUSED || prepProgress.errors.isNotEmpty() ||
-                    prepProgress.message != null
-                ) {
-                    item {
+                if (showPreparation) {
+                    item(key = "offline-audio") {
                         AudioPreparationCard(
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(160),
+                                placementSpec = null,
+                                fadeOutSpec = tween(120)
+                            ),
                             library = library,
                             prep = prepProgress,
-                            checkingVoices = voiceCheckStatus == VoiceCheckStatus.Checking,
-                            onPrepare = viewModel::prepareAudio,
-                            onPause = viewModel::pauseAudioPreparation,
-                            onRetryFailed = viewModel::retryFailedAudio,
-                            onRefreshTts = viewModel::refreshTts
+                            viewModel = viewModel
                         )
                     }
                 }
             }
             item(key = "deck-import") {
-                ImportCard(library, importProgress, prepProgress.status.working, onPick = { picker.launch(arrayOf("*/*")) })
+                ImportCard(library, importProgress, preparing, onPick = { picker.launch(arrayOf("*/*")) })
             }
         }
     }
@@ -354,94 +372,116 @@ private fun StatValue(title: String, value: Int, ready: Int?, modifier: Modifier
 
 @Composable
 private fun AudioPreparationCard(
-    library: LibraryUi,
-    prep: PrepProgress,
-    checkingVoices: Boolean,
-    onPrepare: () -> Unit,
-    onPause: () -> Unit,
-    onRetryFailed: () -> Unit,
-    onRefreshTts: () -> Unit
+    modifier: Modifier,
+    library: State<LibraryUi>,
+    prep: State<PrepProgress>,
+    viewModel: AppViewModel
 ) {
-    LibraryPanel {
+    LibraryPanel(modifier = modifier) {
         LibrarySectionHeading("Offline audio", Icons.Outlined.GraphicEq)
         Text(
             "Use the deck’s recordings to study offline. Android text-to-speech fills in missing audio.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        if (checkingVoices) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.size(8.dp))
-                Text("Checking voices…", style = MaterialTheme.typography.bodySmall)
-            }
-        } else when (val tts = library.tts) {
-            is TtsState.MissingLanguage -> {
-                ErrorLine(tts.message)
-                OutlinedButton(onClick = onRefreshTts) { Text("Check again") }
-            }
-            is TtsState.Error -> {
-                ErrorLine(tts.message)
-                OutlinedButton(onClick = onRefreshTts) { Text("Check again") }
-            }
-            is TtsState.Ready -> {
-                Text(
-                    "Voice: ${tts.englishVoice.label}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            TtsState.Initializing -> {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.size(8.dp))
-                    Text("Starting text-to-speech…", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-        AudioPreparationControls(prep, library, onPrepare, onPause, onRetryFailed)
+        AudioPreparationVoice(library, viewModel)
+        AudioPreparationControls(
+            prep = prep,
+            library = library,
+            onPrepare = viewModel::prepareAudio,
+            onPause = viewModel::pauseAudioPreparation,
+            onRetryFailed = viewModel::retryFailedAudio
+        )
     }
 }
 
 @Composable
+private fun AudioPreparationVoice(library: State<LibraryUi>, viewModel: AppViewModel) {
+    val voiceCheckStatus by viewModel.voiceCheckStatus.collectAsStateWithLifecycle()
+    val tts by remember(library) {
+        derivedStateOf(structuralEqualityPolicy()) { library.value.tts }
+    }
+    if (voiceCheckStatus == VoiceCheckStatus.Checking) {
+        VoiceLoading("Checking voices…")
+    } else when (val state = tts) {
+        is TtsState.MissingLanguage -> {
+            ErrorLine(state.message)
+            OutlinedButton(onClick = viewModel::refreshTts) { Text("Check again") }
+        }
+        is TtsState.Error -> {
+            ErrorLine(state.message)
+            OutlinedButton(onClick = viewModel::refreshTts) { Text("Check again") }
+        }
+        is TtsState.Ready -> Text(
+            "Voice: ${state.englishVoice.label}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        TtsState.Initializing -> VoiceLoading("Starting text-to-speech…")
+    }
+}
+
+@Composable
+private fun VoiceLoading(message: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.size(8.dp))
+        Text(message, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+private data class ImportCardUi(
+    val hasDeck: Boolean,
+    val sessionActive: Boolean,
+    val importing: Boolean,
+    val compact: Boolean
+)
+
+@Composable
 private fun ImportCard(
-    library: LibraryUi,
-    progress: ImportProgress,
+    library: State<LibraryUi>,
+    progress: State<ImportProgress>,
     preparing: Boolean,
     onPick: () -> Unit
 ) {
-    if (library.hasDeck && !progress.running && progress.error == null &&
-        library.importState?.status != "RUNNING" && library.importState?.status != "FAILED"
-    ) {
+    val card by remember(library, progress) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val currentLibrary = library.value
+            val currentProgress = progress.value
+            val importStatus = currentLibrary.importState?.status
+            ImportCardUi(
+                hasDeck = currentLibrary.hasDeck,
+                sessionActive = currentLibrary.sessionActive,
+                importing = currentProgress.running,
+                compact = currentLibrary.hasDeck && !currentProgress.running && currentProgress.error == null &&
+                    importStatus != "RUNNING" && importStatus != "FAILED"
+            )
+        }
+    }
+    val canImport = !card.importing && !card.sessionActive && !preparing
+    if (card.compact) {
         Column(
             modifier = Modifier
                 .widthIn(max = 600.dp)
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp)
         ) {
-            if (progress.message != null) {
-                Text(
-                    progress.message,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            CompactImportMessage(progress)
             TextButton(
                 onClick = onPick,
-                enabled = !library.sessionActive && !preparing,
+                enabled = canImport,
                 contentPadding = PaddingValues(horizontal = 4.dp)
             ) {
                 Icon(Icons.Outlined.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.size(8.dp))
                 Text("Choose another .apkg")
             }
-            ImportAvailabilityNote(library, preparing)
+            ImportAvailabilityNote(card.sessionActive, preparing)
         }
         return
     }
     LibraryPanel {
-        if (library.hasDeck) {
+        if (card.hasDeck) {
             LibrarySectionHeading("Deck file", Icons.Outlined.FileOpen)
         } else {
             DeckMark(Modifier.align(Alignment.CenterHorizontally))
@@ -453,33 +493,15 @@ private fun ImportCard(
             )
         }
         Text(
-            if (library.hasDeck) "Re-import a deck to update its cards and recordings while keeping your review history."
+            if (card.hasDeck) "Re-import a deck to update its cards and recordings while keeping your review history."
             else "Choose a DE1K or MvJ Kaishi .apkg file to import cards and recordings for screen-off study.",
             modifier = Modifier.fillMaxWidth(),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = if (library.hasDeck) TextAlign.Start else TextAlign.Center
+            textAlign = if (card.hasDeck) TextAlign.Start else TextAlign.Center
         )
-        if (progress.running) {
-            val fraction = progress.fraction
-            if (fraction == null) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            } else {
-                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-            }
-            Text(
-                progress.message ?: "Importing…",
-                style = MaterialTheme.typography.bodySmall
-            )
-        } else if (progress.error != null) {
-            ErrorLine(progress.error)
-        } else if (progress.message != null) {
-            Text(progress.message, style = MaterialTheme.typography.bodySmall)
-        } else {
-            library.importState?.let { ImportStatus(it) }
-        }
-        val canImport = !progress.running && !library.sessionActive && !preparing
-        if (library.hasDeck) {
+        ImportFeedback(progress, library)
+        if (card.hasDeck) {
             OutlinedButton(
                 onClick = onPick,
                 enabled = canImport,
@@ -501,14 +523,44 @@ private fun ImportCard(
                 Text("Choose .apkg file", style = MaterialTheme.typography.titleMedium)
             }
         }
-        ImportAvailabilityNote(library, preparing)
+        ImportAvailabilityNote(card.sessionActive, preparing)
     }
 }
 
 @Composable
-private fun ImportAvailabilityNote(library: LibraryUi, preparing: Boolean) {
+private fun CompactImportMessage(progress: State<ImportProgress>) {
+    progress.value.message?.let {
+        Text(
+            it,
+            modifier = Modifier.padding(horizontal = 4.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun ImportFeedback(progress: State<ImportProgress>, library: State<LibraryUi>) {
+    val current = progress.value
+    if (current.running) {
+        WorkProgressIndicator(current.fraction)
+        Text(current.message ?: "Importing…", style = MaterialTheme.typography.bodySmall)
+    } else if (current.error != null) {
+        ErrorLine(current.error)
+    } else if (current.message != null) {
+        Text(current.message, style = MaterialTheme.typography.bodySmall)
+    } else {
+        val importState by remember(library) {
+            derivedStateOf(structuralEqualityPolicy()) { library.value.importState }
+        }
+        importState?.let { ImportStatus(it) }
+    }
+}
+
+@Composable
+private fun ImportAvailabilityNote(sessionActive: Boolean, preparing: Boolean) {
     val message = when {
-        library.sessionActive -> "Finish or dismiss the current session before importing another deck."
+        sessionActive -> "Finish or dismiss the current session before importing another deck."
         preparing -> "Pause audio preparation to import another deck."
         else -> return
     }
@@ -533,9 +585,13 @@ private fun ImportStatus(state: ImportStateEntity) {
 }
 
 @Composable
-private fun LibraryPanel(featured: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+private fun LibraryPanel(
+    modifier: Modifier = Modifier,
+    featured: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
+) {
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .widthIn(max = 600.dp)
             .fillMaxWidth(),
         color = if (featured) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
