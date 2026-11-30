@@ -23,7 +23,6 @@ import com.ankibackground.session.SessionSnapshot
 import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.srs.FsrsWeights
 import com.ankibackground.srs.QueuePolicy
-import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,7 +84,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val countsFlow = combine(nowFlow, signatureFlow, graph.importDao().observeDeck()) { now, signature, deck ->
         Triple(now, signature, deck)
     }.flatMapLatest { (now, signature, deck) ->
-        graph.cardDao().observeStudyCounts(now, StudyDay.key(now), signature, deck?.id)
+        QueuePolicy.observeStudyCounts(graph.cardDao(), now, signature, deck?.id)
             .map { Triple(deck, it, signature) }
     }
     private val baseFlow = combine(

@@ -3,25 +3,32 @@ package com.ankibackground.srs
 import androidx.room.Room
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.ReviewEntity
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class QueuePolicyTest {
     private lateinit var db: AppDatabase
 
-    private val now = 100L
-    private val today = "2023-11-14"
+    private val minute = 60_000L
+    private val now = StudyDay.startsAt(LocalDate.of(2023, 11, 14)) + 6 * 60 * minute
+    private val today = StudyDay.key(now)
+    private val tomorrow = StudyDay.startsAt(StudyDay.date(now).plusDays(1))
     private val signature = "current-audio"
 
     @Before
@@ -39,6 +46,8 @@ class QueuePolicyTest {
         id: Long,
         sortIndex: Int = id.toInt(),
         due: Long? = null,
+        state: Int = if (due == null) 0 else 2,
+        lastReview: Long? = null,
         introducedOn: String? = null,
         audioSignature: String? = signature
     ) = CardEntity(
@@ -55,14 +64,15 @@ class QueuePolicyTest {
         definitionsJson = "[]",
         example = "",
         translation = "",
-        fsrsState = if (due == null) 0 else 2,
+        fsrsState = state,
         due = due ?: 0L,
+        lastReview = lastReview,
         introducedOn = introducedOn,
         audioSignature = audioSignature
     )
 
-    private suspend fun next(dailyNewLimit: Int = 1, excludeId: Long? = null): CardEntity? =
-        QueuePolicy.next(db.cardDao(), now, today, dailyNewLimit, signature, excludeId)
+    private suspend fun next(dailyNewLimit: Int = 1, justReviewedId: Long? = null): CardEntity? =
+        QueuePolicy.next(db.cardDao(), now, dailyNewLimit, signature, justReviewedId)
 
     @Test
     fun dueReviewsComeBeforeNewCardsAndFollowDueThenDeckOrder() = runBlocking {
@@ -74,7 +84,8 @@ class QueuePolicyTest {
         cards.insert(card(10, sortIndex = 2, due = now - 1))
 
         assertEquals(10L, next()?.id)
-        assertEquals(11L, next(excludeId = 10)?.id)
+        cards.update(card(10, sortIndex = 2, due = now - 1, audioSignature = null))
+        assertEquals(11L, next()?.id)
     }
 
     @Test
@@ -83,11 +94,12 @@ class QueuePolicyTest {
         cards.insert(card(1, sortIndex = 3))
         cards.insert(card(3, sortIndex = 1))
         cards.insert(card(2, sortIndex = 1))
-        cards.insert(card(4, due = now + 1, introducedOn = today))
-        cards.insert(card(5, due = now + 1, introducedOn = "2023-11-13"))
+        cards.insert(card(4, due = tomorrow, introducedOn = today))
+        cards.insert(card(5, due = tomorrow, introducedOn = "2023-11-13"))
 
         assertEquals(2L, next(dailyNewLimit = 2)?.id)
-        assertEquals(3L, next(dailyNewLimit = 2, excludeId = 2)?.id)
+        cards.update(card(2, sortIndex = 1, audioSignature = null))
+        assertEquals(3L, next(dailyNewLimit = 2)?.id)
         assertNull(next(dailyNewLimit = 1))
         assertEquals(3, QueuePolicy.remainingNew(dailyNewLimit = 8, introducedToday = 5))
         assertEquals(0, QueuePolicy.remainingNew(dailyNewLimit = 1, introducedToday = 2))
@@ -100,7 +112,8 @@ class QueuePolicyTest {
         cards.insert(card(9, due = now))
 
         assertEquals(9L, next(dailyNewLimit = 0)?.id)
-        assertNull(next(dailyNewLimit = 0, excludeId = 9))
+        cards.update(card(9, due = tomorrow))
+        assertNull(next(dailyNewLimit = 0))
     }
 
     @Test
@@ -108,17 +121,15 @@ class QueuePolicyTest {
         val cards = db.cardDao()
         cards.insert(card(1, due = now - 1, audioSignature = "old"))
         cards.insert(card(2, due = now))
-        cards.insert(card(3, due = now + 1, introducedOn = today, audioSignature = "old"))
+        cards.insert(card(3, due = tomorrow, introducedOn = today, audioSignature = "old"))
         cards.insert(card(4, audioSignature = null))
         cards.insert(card(5))
 
         assertEquals(2L, next()?.id)
-        assertEquals(5L, next(dailyNewLimit = 2, excludeId = 2)?.id)
-        assertNull(next(dailyNewLimit = 1, excludeId = 2))
-        assertNull(QueuePolicy.next(cards, now, today, dailyNewLimit = 2, audioSignature = null))
-        assertEquals(true, QueuePolicy.hasEligibleCards(cards, now, today, dailyNewLimit = 1, excludeId = 2))
+        assertNull(QueuePolicy.next(cards, now, dailyNewLimit = 2, audioSignature = null))
+        assertTrue(QueuePolicy.hasEligibleCards(cards, now, dailyNewLimit = 1))
 
-        val counts = cards.observeStudyCounts(now, today, signature).first()
+        val counts = QueuePolicy.observeStudyCounts(cards, now, signature).first()
         assertEquals(5, counts.total)
         assertEquals(2, counts.due)
         assertEquals(2, counts.newCards)
@@ -127,14 +138,91 @@ class QueuePolicyTest {
         assertEquals(1, counts.preparedDue)
         assertEquals(1, counts.preparedNew)
 
-        val withoutSignature = cards.observeStudyCounts(now, today, null).first()
+        val withoutSignature = QueuePolicy.observeStudyCounts(cards, now, null).first()
         assertEquals(0, withoutSignature.prepared)
         assertEquals(0, withoutSignature.preparedNew)
+
+        cards.update(card(2, due = tomorrow))
+        assertEquals(5L, next(dailyNewLimit = 2)?.id)
+        assertNull(next(dailyNewLimit = 1))
     }
 
     @Test
-    fun studyDayUsesLocalDate() {
-        val t = 1_700_000_000_000L
-        assertEquals("2023-11-14", StudyDay.key(t, java.time.ZoneId.of("UTC")))
+    fun dueLearningPrecedesReviewsAndLearningAheadFollowsNewCards() = runBlocking {
+        val cards = db.cardDao()
+        cards.insert(card(1, due = now - minute))
+        cards.insert(card(2, due = now, state = 3))
+        cards.insert(card(3, due = now + minute, state = 1))
+        cards.insert(card(4, due = now + 20 * minute, state = 3))
+        cards.insert(card(5))
+        cards.insert(card(6, due = now + 20 * minute + 1, state = 1))
+
+        assertEquals(2L, next()?.id)
+        cards.update(card(2, due = tomorrow))
+        assertEquals(1L, next()?.id)
+        cards.update(card(1, due = tomorrow))
+        assertEquals(5L, next()?.id)
+        assertEquals(3L, next(dailyNewLimit = 0)?.id)
+        assertEquals(4L, next(dailyNewLimit = 0, justReviewedId = 3)?.id)
+        cards.update(card(4, due = tomorrow, state = 3))
+        assertEquals(3L, next(dailyNewLimit = 0, justReviewedId = 3)?.id)
+        assertEquals(1, QueuePolicy.observeStudyCounts(cards, now, signature).first().preparedDue)
+        cards.update(card(3, due = tomorrow, state = 1))
+        assertNull(next(dailyNewLimit = 0))
+    }
+
+    @Test
+    fun dayBoundaryKeepsTomorrowLearningOutAndReleasesLegacyReviewAndLearningAtRollover() = runBlocking {
+        val cards = db.cardDao()
+        val beforeBoundary = tomorrow - minute
+        cards.insert(card(1, due = tomorrow + 5 * minute, state = 1, lastReview = beforeBoundary))
+        cards.insert(card(2, due = tomorrow + 6 * 60 * minute, state = 2, lastReview = beforeBoundary))
+
+        assertNull(QueuePolicy.next(cards, beforeBoundary, 0, signature))
+        assertEquals(0, QueuePolicy.observeStudyCounts(cards, beforeBoundary, signature).first().preparedDue)
+        assertEquals(1L, QueuePolicy.next(cards, tomorrow, 0, signature)?.id)
+        assertEquals(2, QueuePolicy.observeStudyCounts(cards, tomorrow, signature).first().preparedDue)
+    }
+
+    @Test
+    fun oldMidnightLabelsUseFirstGradeTimeForTheNewCardLimit() = runBlocking {
+        val cards = db.cardDao()
+        val afterMidnight = tomorrow - 2 * 60 * minute
+        cards.insert(card(1, due = tomorrow + 24 * 60 * minute, introducedOn = StudyDay.key(tomorrow)))
+        cards.insert(card(2))
+        db.reviewDao().insert(ReviewEntity(
+            presentationId = "legacy-first-grade",
+            cardId = 1,
+            cardSourceKey = "guid:1",
+            presentedAt = afterMidnight,
+            ratedAt = afterMidnight,
+            rating = 3,
+            wasNew = true,
+            studyDay = StudyDay.key(tomorrow),
+            stateBefore = 0,
+            stateAfter = 2,
+            stabilityBefore = null,
+            stabilityAfter = 1.0,
+            difficultyBefore = null,
+            difficultyAfter = 5.0,
+            dueBefore = 0L,
+            dueAfter = tomorrow + 24 * 60 * minute
+        ))
+
+        assertNull(QueuePolicy.next(cards, afterMidnight, 1, signature))
+        assertEquals(1, QueuePolicy.observeStudyCounts(cards, afterMidnight, signature).first().introducedToday)
+        assertEquals(2L, QueuePolicy.next(cards, tomorrow, 1, signature)?.id)
+        assertEquals(0, QueuePolicy.observeStudyCounts(cards, tomorrow, signature).first().introducedToday)
+    }
+
+    @Test
+    fun studyDayUsesFourInTheMorningLocalTimeAcrossDaylightSaving() {
+        val zone = ZoneId.of("America/New_York")
+        val boundary = Instant.parse("2026-03-08T08:00:00Z").toEpochMilli()
+        assertEquals("2026-03-07", StudyDay.key(boundary - 1, zone))
+        assertEquals("2026-03-08", StudyDay.key(boundary, zone))
+        assertEquals(boundary, StudyDay.startsAt(StudyDay.date(boundary, zone), zone))
+        val previousBoundary = StudyDay.startsAt(StudyDay.date(boundary - 1, zone), zone)
+        assertEquals(23 * 60 * minute, boundary - previousBoundary)
     }
 }

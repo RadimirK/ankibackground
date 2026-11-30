@@ -14,6 +14,7 @@ import com.ankibackground.data.CardEntity
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ImportStateEntity
 import com.ankibackground.data.JsonCodec
+import com.ankibackground.data.MAX_DAILY_NEW_LIMIT
 import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -219,7 +220,9 @@ class ApkgImporter(
                     imports.putDeck(
                         existingDeck?.copy(
                             name = deckInfo.name, cardCount = count, archiveName = archiveName, importedAt = now
-                        ) ?: DeckEntity(deckInfo.id, deckInfo.name, count, archiveName, now)
+                        ) ?: DeckEntity(
+                            deckInfo.id, deckInfo.name, count, archiveName, now, dailyNewLimit = deckInfo.newLimit
+                        )
                     )
                     imports.selectDeck(deckInfo.id, now)
                     imports.put(
@@ -332,7 +335,7 @@ class ApkgImporter(
         val explanationAudioPath: String?
     )
 
-    private data class DeckInfo(val id: Long, val name: String)
+    private data class DeckInfo(val id: Long, val name: String, val newLimit: Int?)
 
     private fun readCollection(dbFile: File): Pair<List<Row>, DeckInfo> {
         return SQLiteDatabase.openDatabase(
@@ -340,11 +343,14 @@ class ApkgImporter(
             null,
             SQLiteDatabase.OPEN_READONLY
         ).use { sqlite ->
-            val (models, decks) = sqlite.rawQuery("SELECT * FROM col LIMIT 1", null).use { cursor ->
+            val (models, decks, presets) = sqlite.rawQuery("SELECT * FROM col LIMIT 1", null).use { cursor ->
                 check(cursor.moveToFirst()) { "The archive is missing Anki collection metadata" }
                 val modelColumn = cursor.getColumnIndex("models")
                 val models = if (modelColumn >= 0) JSONObject(cursor.getString(modelColumn) ?: "{}") else null
-                models to JSONObject(cursor.string("decks"))
+                val presetColumn = cursor.getColumnIndex("dconf")
+                val presets = if (presetColumn < 0) null else cursor.getString(presetColumn)
+                    ?.takeIf { it.isNotBlank() }?.let(::JSONObject)
+                Triple(models, JSONObject(cursor.string("decks")), presets)
             }
             val layouts = mutableMapOf<Long, DeckParser.Layout>()
             val rows = mutableListOf<Row>()
@@ -382,7 +388,7 @@ class ApkgImporter(
                     .thenBy { it.noteId }
                     .thenBy { it.ord }
             )
-            ordered to readDeckInfo(decks, ordered.first().deckId)
+            ordered to readDeckInfo(decks, presets, ordered.first().deckId)
         }
     }
 
@@ -403,13 +409,17 @@ class ApkgImporter(
             ?: error("Unsupported Anki note type \"$name\". Supported note types are DE1K and MvJ Listening.")
     }
 
-    private fun readDeckInfo(decks: JSONObject, fallbackId: Long): DeckInfo {
+    private fun readDeckInfo(decks: JSONObject, presets: JSONObject?, fallbackId: Long): DeckInfo {
         val id = if (decks.has(fallbackId.toString())) fallbackId else {
             decks.keys().asSequence().firstOrNull()?.toLongOrNull() ?: fallbackId
         }
-        val name = decks.optJSONObject(id.toString())?.optString("name")
+        val deck = decks.optJSONObject(id.toString())
+        val name = deck?.optString("name")
             ?.takeIf { it.isNotBlank() } ?: "Imported deck"
-        return DeckInfo(id, name)
+        val preset = deck?.optString("conf")?.let { presets?.optJSONObject(it) }
+        val limit = deck?.optInt("newLimit", -1)?.takeIf { it >= 0 }
+            ?: preset?.optJSONObject("new")?.optInt("perDay", -1)?.takeIf { it >= 0 }
+        return DeckInfo(id, name, limit?.coerceAtMost(MAX_DAILY_NEW_LIMIT))
     }
 
     private fun Cursor.long(column: String): Long = getLong(getColumnIndexOrThrow(column))

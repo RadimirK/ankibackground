@@ -213,7 +213,7 @@ private fun DeckCard(library: LibraryUi, onStartSession: () -> Unit) {
 private fun StatsRow(library: LibraryUi) {
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         StatTile(
-            title = "Due ready",
+            title = "Reviews ready",
             value = library.preparedDue.toString(),
             subtitle = "of ${library.due}",
             modifier = Modifier.weight(1f)

@@ -3,6 +3,8 @@ package com.ankibackground.data
 import android.app.Application
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.Room
+import com.ankibackground.srs.QueuePolicy
+import com.ankibackground.srs.StudyDay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -13,6 +15,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -55,7 +58,7 @@ class AppDatabaseMigrationTest {
                 .build()
             try {
                 val cards = db.cardDao()
-                val migrated = checkNotNull(cards.nextPreparedDue(200, "old-voice", null))
+                val migrated = checkNotNull(QueuePolicy.next(cards, 200, 0, "old-voice"))
                 assertEquals(42L, migrated.id)
                 assertEquals(2, migrated.fsrsState)
                 assertEquals(10.0, migrated.stability)
@@ -122,6 +125,7 @@ class AppDatabaseMigrationTest {
             val cards = db.cardDao()
             val decks = db.importDao()
             val day = "2026-01-01"
+            val now = StudyDay.startsAt(LocalDate.parse(day)) + 100
             val first = CardEntity(
                 deckId = 1,
                 sourceKey = "german:0",
@@ -160,24 +164,22 @@ class AppDatabaseMigrationTest {
             decks.putDeck(DeckEntity(1, "German", 1, null, 100))
             decks.putDeck(DeckEntity(2, "Japanese", 1, null, 200))
 
-            assertEquals(0, cards.introducedOn(day))
-            assertEquals(japaneseCardId, cards.nextPreparedNew(null, null)?.id)
-            assertNull(cards.nextPreparedDue(100, "old-voice", null))
-            assertEquals(StudyCounts(1, 0, 1, 0, 1, 0, 1), cards.observeStudyCounts(100, day, null).first())
+            assertEquals(japaneseCardId, QueuePolicy.next(cards, now, 1, null)?.id)
+            assertNull(QueuePolicy.next(cards, now, 0, "old-voice"))
+            assertEquals(StudyCounts(1, 0, 1, 0, 1, 0, 1), QueuePolicy.observeStudyCounts(cards, now, null).first())
             assertEquals(listOf(japaneseCardId), cards.allForActiveDeck().map { it.id })
             assertEquals(
                 StudyCounts(1, 1, 0, 1, 1, 1, 0),
-                cards.observeStudyCounts(100, day, "old-voice", deckId = 1).first()
+                QueuePolicy.observeStudyCounts(cards, now, "old-voice", deckId = 1).first()
             )
 
             decks.selectDeck(1, selectedAt = 200)
             assertEquals(listOf(1L, 2L), decks.observeDecks().first().map { it.id })
-            assertEquals(1, cards.introducedOn(day))
-            assertNull(cards.nextPreparedNew(null, null))
-            assertEquals(germanCardId, cards.nextPreparedDue(100, "old-voice", null)?.id)
+            assertNull(QueuePolicy.next(cards, now, 1, null))
+            assertEquals(germanCardId, QueuePolicy.next(cards, now, 0, "old-voice")?.id)
             assertEquals(
                 StudyCounts(1, 1, 0, 1, 1, 1, 0),
-                cards.observeStudyCounts(100, day, "old-voice").first()
+                QueuePolicy.observeStudyCounts(cards, now, "old-voice").first()
             )
             assertEquals(2, cards.count())
             assertEquals(1, cards.countForDeck(2))

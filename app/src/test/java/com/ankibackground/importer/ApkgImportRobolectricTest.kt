@@ -167,6 +167,7 @@ class ApkgImportRobolectricTest {
             val first = importer.import(Uri.fromFile(archive), archive.name)
             assertEquals(1_000, first.cards)
             assertEquals(1_000, first.inserted)
+            assertEquals(10, db.importDao().getActiveDeck()?.dailyNewLimit)
             assertEquals(1_000, db.cardDao().count())
 
             val all = db.cardDao().all()
@@ -225,6 +226,7 @@ class ApkgImportRobolectricTest {
             val imported = importer.import(Uri.fromFile(archive), archive.name)
             assertEquals("MvJ Kaishi", imported.deckName)
             assertEquals(1500, imported.inserted)
+            assertEquals(20, db.importDao().getActiveDeck()?.dailyNewLimit)
             val cards = db.cardDao().allForActiveDeck()
             assertEquals((1..1500).toList(), cards.map { it.sortIndex })
             assertTrue(cards.all { it.sourceLanguage == "ja" && it.audioSignature == RECORDED_AUDIO_SIGNATURE })

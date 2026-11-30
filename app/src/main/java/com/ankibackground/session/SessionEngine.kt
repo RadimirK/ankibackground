@@ -61,7 +61,8 @@ class SessionEngine internal constructor(
     private val db: AppDatabase,
     private val settings: SettingsRepository,
     private val audio: SessionAudio,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val nowMillis: () -> Long = System::currentTimeMillis
 ) {
     private val _state = MutableStateFlow(SessionSnapshot())
     val state: StateFlow<SessionSnapshot> = _state.asStateFlow()
@@ -194,17 +195,16 @@ class SessionEngine internal constructor(
     }
 
     private suspend fun startNewSessionLocked() {
-        val now = System.currentTimeMillis()
-        val today = StudyDay.key(now)
+        val now = nowMillis()
         val currentSettings = settings.current()
         var waitingForAudio = false
         val (first, row) = db.withTransaction {
             val cards = db.cardDao()
             val newCardLimit = db.importDao().getActiveDeck()?.dailyNewLimit ?: currentSettings.dailyNewLimit
             val signature = audio.currentSignature(currentSettings)
-            val card = QueuePolicy.next(cards, now, today, newCardLimit, signature)
+            val card = QueuePolicy.next(cards, now, newCardLimit, signature)
             val session = if (card == null) {
-                waitingForAudio = QueuePolicy.hasEligibleCards(cards, now, today, newCardLimit)
+                waitingForAudio = QueuePolicy.hasEligibleCards(cards, now, newCardLimit)
                 SessionStateEntity(finishedAt = now, sessionStartedAt = now)
             } else {
                 SessionStateEntity(
@@ -294,7 +294,7 @@ class SessionEngine internal constructor(
         val snapshot = _state.value
         if (!CommandGate.acceptsGrade(presentationId, snapshot)) return
         val card = currentCard ?: snapshot.cardId?.let { db.cardDao().byId(it) } ?: return
-        val now = System.currentTimeMillis()
+        val now = nowMillis()
         val today = StudyDay.key(now)
         val currentSettings = settings.current()
         val row = db.sessionDao().get() ?: return
@@ -363,11 +363,9 @@ class SessionEngine internal constructor(
             val good = row.goodCount + if (rating == Rating.GOOD) 1 else 0
             val again = row.againCount + if (rating == Rating.AGAIN) 1 else 0
             val signature = audio.currentSignature(currentSettings)
-            val next = QueuePolicy.next(cards, now, today, newCardLimit, signature, excludeId = card.id)
+            val next = QueuePolicy.next(cards, now, newCardLimit, signature, justReviewedId = card.id)
             if (next == null) {
-                waitingForAudio = QueuePolicy.hasEligibleCards(
-                    cards, now, today, newCardLimit, excludeId = card.id
-                )
+                waitingForAudio = QueuePolicy.hasEligibleCards(cards, now, newCardLimit)
                 nextRow = row.copy(
                     active = false,
                     cardId = null,
@@ -461,7 +459,7 @@ class SessionEngine internal constructor(
     }
 
     private suspend fun markFinishedLocked(row: SessionStateEntity, message: String) {
-        val now = System.currentTimeMillis()
+        val now = nowMillis()
         val finished = row.copy(
             active = false,
             cardId = null,

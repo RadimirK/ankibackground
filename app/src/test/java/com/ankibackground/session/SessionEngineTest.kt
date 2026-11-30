@@ -15,6 +15,8 @@ import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.data.VolumeKeyAction
 import com.ankibackground.data.VolumeKeyBindings
 import com.ankibackground.data.VolumeKeyGesture
+import com.ankibackground.srs.QueuePolicy
+import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +36,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -44,6 +47,7 @@ class SessionEngineTest {
     private lateinit var scope: CoroutineScope
     private lateinit var engine: SessionEngine
     private lateinit var player: FakePlayer
+    private val now = StudyDay.startsAt(LocalDate.of(2026, 11, 30)) + 6 * 60 * 60_000L
 
     @Volatile
     private var audioSignature: String? = "current-audio"
@@ -84,7 +88,7 @@ class SessionEngineTest {
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         settings = SettingsRepository(context)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        engine = SessionEngine(db, settings, audio, scope)
+        engine = SessionEngine(db, settings, audio, scope) { now }
         player = FakePlayer()
         engine.attachPlayer(player)
 
@@ -113,6 +117,9 @@ class SessionEngineTest {
         predicate: (SessionSnapshot) -> Boolean
     ): SessionSnapshot = withTimeout(10_000) { engine.state.first(predicate) }
 
+    private suspend fun introducedToday() =
+        QueuePolicy.observeStudyCounts(db.cardDao(), now, audioSignature).first().introducedToday
+
     @Test
     fun gradeAdvancesOnceAndDuplicateCommandCreatesOneReview() = runBlocking {
         engine.startSession()
@@ -135,8 +142,8 @@ class SessionEngineTest {
         assertEquals(1, db.cardDao().byId(question.cardId!!)!!.reps)
         assertNotEquals(answer.presentationId, next.presentationId)
         assertEquals(3, db.reviewDao().byPresentation(answer.presentationId!!)!!.rating)
-        val today = com.ankibackground.srs.StudyDay.key(System.currentTimeMillis())
-        assertEquals(1, db.cardDao().introducedOn(today))
+        val today = StudyDay.key(now)
+        assertEquals(1, introducedToday())
         assertEquals(today, db.cardDao().byId(question.cardId!!)!!.introducedOn)
         // The next new card is on screen but has not been graded, so it is not counted yet.
         assertEquals(null, db.cardDao().byId(next.cardId!!)!!.introducedOn)
@@ -154,13 +161,19 @@ class SessionEngineTest {
             val answer = await { it.phase == Phase.ANSWER }
 
             engine.grade(answer.presentationId, Rating.GOOD)
+            val learning = await { it.phase == Phase.QUESTION && it.presentationId != answer.presentationId }
+            assertEquals(question.cardId, learning.cardId)
+            assertEquals(2, db.cardDao().newCount())
+            assertEquals(1, introducedToday())
+            engine.reveal(learning.presentationId)
+            await { it.phase == Phase.ANSWER }
+            engine.grade(learning.presentationId, Rating.GOOD)
             val finished = await { it.phase == Phase.FINISHED }
-            assertEquals(1, finished.reviewed)
-            assertEquals(1, finished.good)
+            assertEquals(2, finished.reviewed)
+            assertEquals(2, finished.good)
             assertEquals(0, finished.again)
             assertEquals(2, db.cardDao().newCount())
-            val review = db.reviewDao().byPresentation(answer.presentationId!!)!!
-            assertEquals(1, db.cardDao().introducedOn(review.studyDay))
+            assertEquals(1, introducedToday())
 
             engine.startSession()
             val noCards = await { it.phase == Phase.FINISHED && it.reviewed == 0 }
@@ -178,8 +191,8 @@ class SessionEngineTest {
         val first = requireNotNull(cards.bySourceKey("guid-1:0"))
         val reviewCard = first.copy(
             fsrsState = 2,
-            due = System.currentTimeMillis() - 1_000,
-            lastReview = System.currentTimeMillis() - 20L * 24 * 60 * 60 * 1000,
+            due = now - 1_000,
+            lastReview = now - 20L * 24 * 60 * 60 * 1000,
             stability = 20.0,
             difficulty = 5.0,
             reps = 4
@@ -212,10 +225,15 @@ class SessionEngineTest {
         engine.reveal(secondQuestion.presentationId)
         await { it.phase == Phase.ANSWER }
         engine.grade(secondQuestion.presentationId, Rating.GOOD)
-        await { it.phase == Phase.FINISHED && it.reviewed == 1 }
-        assertEquals(1, cards.introducedOn(review.studyDay))
+        val next = await { it.phase == Phase.QUESTION && it.presentationId != secondQuestion.presentationId }
+        assertEquals(otherCardId, next.cardId)
+        engine.reveal(next.presentationId)
+        await { it.phase == Phase.ANSWER }
+        engine.grade(next.presentationId, Rating.GOOD)
+        await { it.phase == Phase.FINISHED && it.reviewed == 2 }
+        assertEquals(1, introducedToday())
         decks.selectDeck(1, selectedAt = 4)
-        assertEquals(0, cards.introducedOn(review.studyDay))
+        assertEquals(0, introducedToday())
     }
 
     @Test
@@ -269,9 +287,14 @@ class SessionEngineTest {
         engine.reveal(next.presentationId)
         await { it.phase == Phase.ANSWER }
         engine.grade(next.presentationId, Rating.GOOD)
+        val learning = await { it.phase == Phase.QUESTION && it.presentationId != next.presentationId }
+        assertEquals(third.id, learning.cardId)
+        engine.reveal(learning.presentationId)
+        await { it.phase == Phase.ANSWER }
+        engine.grade(learning.presentationId, Rating.GOOD)
 
         val finished = await { it.phase == Phase.FINISHED }
-        assertEquals(2, finished.reviewed)
+        assertEquals(3, finished.reviewed)
         assertTrue(finished.message.orEmpty().contains("when their offline audio is ready"))
         assertEquals(null, cards.byId(first.id)?.introducedOn)
     }
@@ -352,21 +375,55 @@ class SessionEngineTest {
         settings.setSideButtonsEnabled(true)
         delay(100)
         engine.startSession()
-        repeat(3) { index ->
+        repeat(6) { index ->
             val question = await { it.phase == Phase.QUESTION && it.presentationId != null }
             assertTrue(engine.acceptsHardwareKeys())
             engine.reveal(question.presentationId)
             val answer = await { it.phase == Phase.ANSWER }
-            engine.grade(answer.presentationId, if (index == 2) Rating.AGAIN else Rating.GOOD)
-            if (index < 2) {
+            engine.grade(answer.presentationId, Rating.GOOD)
+            if (index < 5) {
                 await { it.phase == Phase.QUESTION && it.presentationId != answer.presentationId }
             }
         }
         val finished = await { it.phase == Phase.FINISHED }
-        assertEquals(3, finished.reviewed)
-        assertEquals(3, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+        assertEquals(6, finished.reviewed)
+        assertEquals(6, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
         assertEquals(false, db.sessionDao().get()!!.active)
         assertEquals(false, engine.acceptsHardwareKeys())
+    }
+
+    @Test
+    fun failingTheOnlyDueReviewKeepsItsRelearningInTheSameSession() = runBlocking {
+        val cards = db.cardDao()
+        val first = requireNotNull(cards.bySourceKey("guid-1:0"))
+        cards.update(first.copy(
+            fsrsState = 2,
+            due = now - 1,
+            lastReview = now - 7 * 24 * 60 * 60_000L,
+            stability = 5.0,
+            difficulty = 5.0,
+            reps = 2
+        ))
+        db.importDao().putDeck(DeckEntity(1L, "First deck", 3, null, importedAt = 1L, dailyNewLimit = 0))
+
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        engine.reveal(question.presentationId)
+        val answer = await { it.phase == Phase.ANSWER }
+        engine.grade(answer.presentationId, Rating.AGAIN)
+        val relearning = await { it.phase == Phase.QUESTION && it.presentationId != answer.presentationId }
+        assertEquals(first.id, relearning.cardId)
+        assertEquals(1, relearning.again)
+        assertEquals(question.sessionStartedAt, relearning.sessionStartedAt)
+        assertEquals(3, cards.byId(first.id)?.fsrsState)
+        assertTrue(relearning.active)
+
+        engine.reveal(relearning.presentationId)
+        await { it.phase == Phase.ANSWER }
+        engine.grade(relearning.presentationId, Rating.GOOD)
+        val finished = await { it.phase == Phase.FINISHED }
+        assertEquals(2, finished.reviewed)
+        assertEquals(2, cards.byId(first.id)?.fsrsState)
     }
 
     @Test

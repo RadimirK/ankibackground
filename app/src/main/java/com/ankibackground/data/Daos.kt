@@ -10,6 +10,15 @@ import kotlinx.coroutines.flow.Flow
 private const val AUDIO_READY = "(audioSignature = '$RECORDED_AUDIO_SIGNATURE' OR audioSignature = :signature)"
 private const val DECK_ORDER = "ORDER BY MAX(importedAt, selectedAt) DESC, id"
 private const val ACTIVE_DECK = "deckId = COALESCE((SELECT id FROM decks $DECK_ORDER LIMIT 1), deckId)"
+private const val LEARNING = "fsrsState IN (1, 3)"
+private const val DUE_NOW = "(fsrsState != 0 AND due < :nextDayStart AND " +
+    "(due <= :now OR fsrsState = 2 OR lastReview < :dayStart))"
+private const val LEARN_AHEAD = "($LEARNING AND due <= :learnAheadLimit AND due < :nextDayStart)"
+private const val STUDY_DUE = "($DUE_NOW OR $LEARN_AHEAD)"
+// First grades written by earlier versions carried a midnight-based date label.
+private const val INTRODUCED_TODAY = "(id IN (SELECT cardId FROM reviews WHERE wasNew " +
+    "AND ratedAt >= :dayStart AND ratedAt < :nextDayStart) OR (introducedOn = :day " +
+    "AND NOT EXISTS (SELECT 1 FROM reviews WHERE cardId = cards.id AND wasNew)))"
 
 data class StudyCounts(
     val total: Int,
@@ -39,26 +48,42 @@ interface CardDao {
     suspend fun bySourceKey(sourceKey: String): CardEntity?
 
     @Query(
-        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND fsrsState != 0 AND due <= :now " +
-            "AND (:excludeId IS NULL OR id != :excludeId) ORDER BY due, sortIndex, id LIMIT 1"
+        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND $DUE_NOW " +
+            "ORDER BY CASE WHEN $LEARNING AND due <= :now THEN 0 ELSE 1 END, due, sortIndex, id LIMIT 1"
     )
-    suspend fun nextPreparedDue(now: Long, signature: String?, excludeId: Long?): CardEntity?
+    suspend fun nextPreparedDue(now: Long, dayStart: Long, nextDayStart: Long, signature: String?): CardEntity?
 
     @Query(
         "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND fsrsState = 0 " +
-            "AND (:excludeId IS NULL OR id != :excludeId) " +
             "ORDER BY sortIndex, id LIMIT 1"
     )
-    suspend fun nextPreparedNew(signature: String?, excludeId: Long?): CardEntity?
+    suspend fun nextPreparedNew(signature: String?): CardEntity?
 
     @Query(
-        "SELECT EXISTS(SELECT 1 FROM cards WHERE $ACTIVE_DECK AND (:excludeId IS NULL OR id != :excludeId) " +
-            "AND ((fsrsState != 0 AND due <= :now) OR (:allowNew AND fsrsState = 0)))"
+        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND $LEARN_AHEAD " +
+            "ORDER BY id = :justReviewedId, due, sortIndex, id LIMIT 1"
     )
-    suspend fun hasEligibleCards(now: Long, allowNew: Boolean, excludeId: Long?): Boolean
+    suspend fun nextPreparedLearning(
+        learnAheadLimit: Long,
+        nextDayStart: Long,
+        signature: String?,
+        justReviewedId: Long?
+    ): CardEntity?
 
-    @Query("SELECT COUNT(*) FROM cards WHERE $ACTIVE_DECK AND introducedOn = :day")
-    suspend fun introducedOn(day: String): Int
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE $ACTIVE_DECK " +
+            "AND ($STUDY_DUE OR (:allowNew AND fsrsState = 0)))"
+    )
+    suspend fun hasEligibleCards(
+        now: Long,
+        dayStart: Long,
+        nextDayStart: Long,
+        learnAheadLimit: Long,
+        allowNew: Boolean
+    ): Boolean
+
+    @Query("SELECT COUNT(*) FROM cards WHERE $ACTIVE_DECK AND $INTRODUCED_TODAY")
+    suspend fun introducedOn(day: String, dayStart: Long, nextDayStart: Long): Int
 
     @Query("SELECT COUNT(*) FROM cards")
     suspend fun count(): Int
@@ -72,11 +97,11 @@ interface CardDao {
     @Query(
         """
         SELECT COUNT(*) AS total,
-            COUNT(CASE WHEN fsrsState != 0 AND due <= :now THEN 1 END) AS due,
+            COUNT(CASE WHEN $STUDY_DUE THEN 1 END) AS due,
             COUNT(CASE WHEN fsrsState = 0 THEN 1 END) AS newCards,
-            COUNT(CASE WHEN introducedOn = :day THEN 1 END) AS introducedToday,
+            COUNT(CASE WHEN $INTRODUCED_TODAY THEN 1 END) AS introducedToday,
             COUNT(CASE WHEN $AUDIO_READY THEN 1 END) AS prepared,
-            COUNT(CASE WHEN $AUDIO_READY AND fsrsState != 0 AND due <= :now THEN 1 END)
+            COUNT(CASE WHEN $AUDIO_READY AND $STUDY_DUE THEN 1 END)
                 AS preparedDue,
             COUNT(CASE WHEN $AUDIO_READY AND fsrsState = 0 THEN 1 END)
                 AS preparedNew
@@ -84,7 +109,15 @@ interface CardDao {
         WHERE deckId = :deckId OR (:deckId IS NULL AND $ACTIVE_DECK)
         """
     )
-    fun observeStudyCounts(now: Long, day: String, signature: String?, deckId: Long? = null): Flow<StudyCounts>
+    fun observeStudyCounts(
+        now: Long,
+        day: String,
+        dayStart: Long,
+        nextDayStart: Long,
+        learnAheadLimit: Long,
+        signature: String?,
+        deckId: Long?
+    ): Flow<StudyCounts>
 
     @Query("SELECT * FROM cards WHERE id = :id")
     fun observeById(id: Long): Flow<CardEntity?>
