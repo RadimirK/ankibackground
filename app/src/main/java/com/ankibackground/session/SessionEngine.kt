@@ -7,25 +7,23 @@ import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.JsonCodec
-import com.ankibackground.data.ReviewEntity
 import com.ankibackground.data.SessionStateEntity
 import com.ankibackground.data.SettingsRepository
 import com.ankibackground.data.Side
 import com.ankibackground.data.VolumeKeyAction
 import com.ankibackground.data.VolumeKeyGesture
 import com.ankibackground.srs.QueuePolicy
-import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import java.util.UUID
 
 enum class Phase { IDLE, LOADING, QUESTION, ANSWER, PAUSED, FINISHED, ERROR }
@@ -68,26 +66,21 @@ class SessionEngine internal constructor(
     private val settings: SettingsRepository,
     private val audio: SessionAudio,
     private val scope: CoroutineScope,
+    private val onCommandLaunched: ((Job) -> Unit)? = null,
     private val nowMillis: () -> Long = System::currentTimeMillis
 ) {
     private val _state = MutableStateFlow(SessionSnapshot())
     val state: StateFlow<SessionSnapshot> = _state.asStateFlow()
 
     private val mutex = Mutex()
+    private val reviews = SessionReviewTransactions(db, nowMillis)
     private var player: AudioPlayer? = null
     private var acquireAudioFocus: () -> Boolean = { true }
     private var releaseAudioFocus: () -> Unit = {}
     private var currentCard: CardEntity? = null
     private var playbackOrder: PlaybackOrder? = null
 
-    @Volatile
-    private var cachedSettings = AppSettings()
-
-    init {
-        scope.launch {
-            settings.settings.collectLatest { cachedSettings = it }
-        }
-    }
+    internal val cachedSettings = settings.settings.stateIn(scope, SharingStarted.Eagerly, AppSettings())
 
     fun attachPlayer(
         audioPlayer: AudioPlayer,
@@ -210,13 +203,13 @@ class SessionEngine internal constructor(
     internal fun hardwareKeyTarget(): SessionSnapshot? {
         val snapshot = _state.value
         return snapshot.takeIf {
-            cachedSettings.sideButtonsEnabled && it.active &&
+            cachedSettings.value.sideButtonsEnabled && it.active &&
                 (it.phase == Phase.QUESTION || it.phase == Phase.ANSWER || it.phase == Phase.PAUSED)
         }
     }
 
     internal fun onHardwareKey(gesture: VolumeKeyGesture, expected: SessionSnapshot) = command {
-        val settings = cachedSettings
+        val settings = cachedSettings.value
         val snapshot = hardwareKeyTarget() ?: return@command
         // A gesture belongs to the exact card and phase on which the key went down.
         if (!CommandGate.acceptsControl(expected.controlId, snapshot)) return@command
@@ -235,7 +228,8 @@ class SessionEngine internal constructor(
     }
 
     private fun command(block: suspend () -> Unit) {
-        scope.launch { mutex.withLock { block() } }
+        val job = scope.launch { mutex.withLock { block() } }
+        onCommandLaunched?.invoke(job)
     }
 
     private suspend fun startNewSessionLocked() {
@@ -315,89 +309,18 @@ class SessionEngine internal constructor(
         playSide(Side.ANSWER)
     }
 
-    private data class GradeResult(
-        val row: SessionStateEntity,
-        val nextCard: CardEntity?,
-        val waitingForAudio: Boolean
-    )
-
     private suspend fun gradeLocked(presentationId: String?, rating: Rating) {
         val snapshot = _state.value
-        if (!CommandGate.acceptsGrade(presentationId, snapshot)) return
+        if (presentationId == null || !CommandGate.acceptsGrade(presentationId, snapshot)) return
         val currentSettings = settings.current()
         if (rating !in sessionRatings(currentSettings.fourRatingsEnabled)) return
-        val now = nowMillis()
-        val today = StudyDay.key(now)
-        val result = db.withTransaction {
-            val row = db.sessionDao().get() ?: return@withTransaction null
-            if (!row.active || row.presentationId != presentationId || row.side != Side.ANSWER.name || row.paused) {
-                return@withTransaction null
-            }
-            val reviewedPresentation = row.presentationId ?: return@withTransaction null
-            val cardId = row.cardId ?: return@withTransaction null
-            val cards = db.cardDao()
-            val card = cards.byId(cardId) ?: return@withTransaction null
-            val decks = db.importDao()
-            val activeDeck = decks.getActiveDeck()
-            val cardDeck = if (activeDeck?.id == card.deckId) activeDeck else decks.deckById(card.deckId)
-            val newCardLimit = activeDeck?.dailyNewLimit ?: currentSettings.dailyNewLimit
-            val scheduled = scheduleGrade(card, rating, now, cardDeck)
-            val review = ReviewEntity(
-                presentationId = reviewedPresentation,
-                cardId = card.id,
-                cardSourceKey = card.sourceKey,
-                presentedAt = row.presentationStartedAt,
-                ratedAt = now,
-                rating = rating.value,
-                wasNew = card.isNew,
-                studyDay = today,
-                stateBefore = card.fsrsState,
-                stateAfter = scheduled.state,
-                stabilityBefore = card.stability,
-                stabilityAfter = scheduled.stability,
-                difficultyBefore = card.difficulty,
-                difficultyAfter = scheduled.difficulty,
-                dueBefore = card.due,
-                dueAfter = scheduled.due,
-                scheduleBeforeJson = Json.encodeToString(ReviewScheduleBefore(card))
-            )
-            if (db.reviewDao().insert(review) == -1L) return@withTransaction null
-            cards.updateSchedule(
-                id = card.id,
-                state = scheduled.state,
-                step = scheduled.step,
-                stability = scheduled.stability,
-                difficulty = scheduled.difficulty,
-                due = scheduled.due,
-                lastReview = scheduled.lastReview,
-                reps = scheduled.reps,
-                lapses = scheduled.lapses,
-                updatedAt = now
-            )
-            if (card.isNew) cards.markIntroduced(card.id, today)
-
-            val signature = audio.currentSignature(currentSettings)
-            val next = QueuePolicy.next(cards, now, newCardLimit, signature, justReviewedId = card.id) {
-                audio.isReady(it, signature)
-            }
-            val nextRow = row.copy(
-                active = next != null,
-                cardId = next?.id,
-                side = Side.QUESTION.name,
-                presentationId = next?.let { newId() },
-                presentationStartedAt = if (next != null) now else 0L,
-                paused = false,
-                finishedAt = now.takeIf { next == null },
-                undoPresentationId = reviewedPresentation,
-                reviewedCount = row.reviewedCount + 1,
-                goodCount = row.goodCount + if (rating == Rating.GOOD) 1 else 0,
-                againCount = row.againCount + if (rating == Rating.AGAIN) 1 else 0,
-                hardCount = row.hardCount + if (rating == Rating.HARD) 1 else 0,
-                easyCount = row.easyCount + if (rating == Rating.EASY) 1 else 0
-            )
-            db.sessionDao().put(nextRow)
-            GradeResult(nextRow, next, next == null && QueuePolicy.hasEligibleCards(cards, now, newCardLimit))
-        } ?: return
+        val result = reviews.grade(
+            presentationId,
+            rating,
+            currentSettings.dailyNewLimit,
+            currentAudioSignature = { audio.currentSignature(currentSettings) },
+            isAudioReady = audio::isReady
+        ) ?: return
 
         player?.stop()
         val next = result.nextCard
@@ -422,53 +345,7 @@ class SessionEngine internal constructor(
     private suspend fun undoLocked() {
         val snapshot = _state.value
         if (!snapshot.canUndo || player == null) return
-        val (row, card) = db.withTransaction {
-            val session = db.sessionDao().get() ?: return@withTransaction null
-            val presentation = session.undoPresentationId ?: return@withTransaction null
-            val review = db.reviewDao().byPresentation(presentation) ?: return@withTransaction null
-            val previous = review.scheduleBeforeJson?.let {
-                Json.decodeFromString<ReviewScheduleBefore>(it)
-            } ?: return@withTransaction null
-            val cards = db.cardDao()
-            val card = cards.byId(review.cardId) ?: return@withTransaction null
-            if (card.sourceKey != review.cardSourceKey) return@withTransaction null
-            val decks = db.importDao()
-            if (decks.getActiveDeck()?.id != card.deckId) {
-                decks.selectDeck(card.deckId, nowMillis())
-            }
-
-            cards.restoreSchedule(
-                id = card.id,
-                state = review.stateBefore,
-                step = previous.step,
-                stability = review.stabilityBefore,
-                difficulty = review.difficultyBefore,
-                due = review.dueBefore,
-                lastReview = previous.lastReview,
-                reps = previous.reps,
-                lapses = previous.lapses,
-                introducedOn = previous.introducedOn,
-                updatedAt = if (card.updatedAt == review.ratedAt) previous.updatedAt else card.updatedAt
-            )
-            db.reviewDao().delete(presentation)
-            val restored = session.copy(
-                active = true,
-                cardId = card.id,
-                side = Side.ANSWER.name,
-                presentationId = newId(),
-                presentationStartedAt = review.presentedAt,
-                paused = snapshot.paused,
-                finishedAt = null,
-                undoPresentationId = null,
-                reviewedCount = session.reviewedCount - 1,
-                goodCount = session.goodCount - if (review.rating == Rating.GOOD.value) 1 else 0,
-                againCount = session.againCount - if (review.rating == Rating.AGAIN.value) 1 else 0,
-                hardCount = session.hardCount - if (review.rating == Rating.HARD.value) 1 else 0,
-                easyCount = session.easyCount - if (review.rating == Rating.EASY.value) 1 else 0
-            )
-            db.sessionDao().put(restored)
-            restored to checkNotNull(cards.byId(card.id))
-        } ?: return
+        val (row, card) = reviews.undo(paused = snapshot.paused) ?: return
 
         player?.stop()
         useCard(card)
@@ -526,7 +403,7 @@ class SessionEngine internal constructor(
             pauseLocked(FOCUS_UNAVAILABLE)
             return
         }
-        val files = audio.filesForSide(card, side, cachedSettings.playExamples, playbackOrder)
+        val files = audio.filesForSide(card, side, cachedSettings.value.playExamples, playbackOrder)
         if (files.isEmpty()) {
             _state.value = _state.value.copy(
                 message = if (side == Side.QUESTION) {
@@ -553,7 +430,7 @@ class SessionEngine internal constructor(
 
     private fun playFinishPhrase(manual: Boolean) {
         val audioPlayer = player
-        val file = audio.finishFile(manual, cachedSettings.ttsRate)
+        val file = audio.finishFile(manual, cachedSettings.value.ttsRate)
         if (audioPlayer == null || file == null || !acquireAudioFocus()) {
             releaseAudioFocus()
             return

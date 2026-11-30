@@ -77,6 +77,19 @@ class QueuePolicyTest {
         QueuePolicy.next(db.cardDao(), now, dailyNewLimit, signature, justReviewedId)
 
     @Test
+    fun clockBoundaryChangesOnlyWhenDueTimeOrLearningWindowIsCrossed() = runBlocking {
+        val cards = db.cardDao()
+        cards.insert(card(1, due = now + 21 * minute, state = 1))
+        cards.insert(card(2, due = now + minute).copy(suspended = true))
+        cards.insert(card(3, due = now + minute).copy(deckId = 2))
+        suspend fun boundary(at: Long) = cards.libraryClockBoundary(1, at, at + 20 * minute)
+        assertEquals(boundary(now), boundary(now + minute - 1))
+        assertEquals(now + 21 * minute, boundary(now + minute).lastLearningDue)
+        assertNull(boundary(now + 20 * minute).lastDue)
+        assertEquals(now + 21 * minute, boundary(now + 21 * minute).lastDue)
+    }
+
+    @Test
     fun mixedOrderAlternatesAcrossGradedPresentations() = runBlocking {
         db.importDao().putDeck(com.ankibackground.data.DeckEntity(1, "Study", 2, null, now, newCardOrder = "MIXED"))
         db.cardDao().insert(card(1, due = now - minute))

@@ -1,5 +1,6 @@
 package com.ankibackground.srs
 
+import com.ankibackground.data.CardStudyState
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.DEFAULT_DESIRED_RETENTION_PERCENT
 import io.github.openspacedrepetition.Card
@@ -15,7 +16,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 data class ScheduledCard(
-    val state: Int,
+    val state: CardStudyState,
     val step: Int?,
     val stability: Double?,
     val difficulty: Double?,
@@ -71,9 +72,9 @@ object FsrsScheduler {
         } else {
             // java-fsrs measures whole 24-hour intervals between instants.
             builder
-                .state(stateOf(card.fsrsState))
+                .state(card.studyState.toFsrsState())
                 .step(card.fsrsStep?.let { step ->
-                    val size = if (card.fsrsState == 3) deckScheduler.relearningSteps.size else deckScheduler.learningSteps.size
+                    val size = if (card.studyState == CardStudyState.RELEARNING) deckScheduler.relearningSteps.size else deckScheduler.learningSteps.size
                     step.coerceIn(0, (size - 1).coerceAtLeast(0))
                 })
                 .stability(card.stability?.coerceIn(Scheduler.STABILITY_MIN, MAX_REVIEW_DAYS.toDouble()))
@@ -101,7 +102,7 @@ object FsrsScheduler {
             if (stepDay == today) stepDue else StudyDay.startsAt(stepDay, zone)
         }
         return ScheduledCard(
-            state = stateValue(scheduled.state),
+            state = scheduled.state.toStudyState(),
             step = scheduled.step,
             stability = stability,
             difficulty = before.difficulty?.let { nextDifficulty(it, rating, deckScheduler.parameters) }
@@ -109,7 +110,7 @@ object FsrsScheduler {
             due = due,
             lastReview = nowMillis,
             reps = card.reps + 1,
-            lapses = card.lapses + if (rating == Rating.AGAIN && card.fsrsState == 2) 1 else 0
+            lapses = card.lapses + if (rating == Rating.AGAIN && card.studyState == CardStudyState.REVIEW) 1 else 0
         )
     }
 
@@ -209,15 +210,15 @@ object FsrsScheduler {
         }.toTypedArray()
     }
 
-    fun stateOf(value: Int): State = when (value) {
-        2 -> State.REVIEW
-        3 -> State.RELEARNING
-        else -> State.LEARNING
+    private fun CardStudyState.toFsrsState(): State = when (this) {
+        CardStudyState.NEW, CardStudyState.LEARNING -> State.LEARNING
+        CardStudyState.REVIEW -> State.REVIEW
+        CardStudyState.RELEARNING -> State.RELEARNING
     }
 
-    fun stateValue(state: State): Int = when (state) {
-        State.REVIEW -> 2
-        State.RELEARNING -> 3
-        State.LEARNING -> 1
+    private fun State.toStudyState(): CardStudyState = when (this) {
+        State.LEARNING -> CardStudyState.LEARNING
+        State.REVIEW -> CardStudyState.REVIEW
+        State.RELEARNING -> CardStudyState.RELEARNING
     }
 }

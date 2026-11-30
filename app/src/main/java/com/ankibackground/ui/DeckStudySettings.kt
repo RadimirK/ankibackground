@@ -24,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import com.ankibackground.data.DeckEntity
+import com.ankibackground.data.QueueOrder
 import com.ankibackground.data.MAX_DAILY_NEW_LIMIT
 import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.srs.FsrsWeights
@@ -33,7 +34,7 @@ internal fun DeckStudySettings(
     deck: DeckEntity,
     defaultNewLimit: Int,
     onSaveStudySettings: (Int?, Int) -> Unit,
-    onQueueOptions: (String, String, Int, String) -> Unit,
+    onQueueOptions: (String, String, Int, QueueOrder) -> Unit,
     onSaveWeights: (String?) -> Unit
 ) {
     var dailyLimit by rememberSaveable(deck.id, deck.dailyNewLimit) {
@@ -154,12 +155,12 @@ private fun FsrsWeightsDialog(
 private fun QueueOptionsDialog(
     deck: DeckEntity,
     onDismiss: () -> Unit,
-    onSave: (String, String, Int, String) -> Unit
+    onSave: (String, String, Int, QueueOrder) -> Unit
 ) {
     var learning by rememberSaveable(deck.id) { mutableStateOf(deck.learningSteps ?: "1 10") }
     var relearning by rememberSaveable(deck.id) { mutableStateOf(deck.relearningSteps ?: "10") }
     var ahead by rememberSaveable(deck.id) { mutableStateOf(deck.learnAheadMinutes.toString()) }
-    var order by rememberSaveable(deck.id) { mutableStateOf(deck.newCardOrder) }
+    var order by rememberSaveable(deck.id) { mutableStateOf(deck.queueOrder) }
     val minutes = ahead.toIntOrNull()?.takeIf { it in 0..1440 }
     val valid = minutes != null && FsrsScheduler.parseSteps(learning) != null && FsrsScheduler.parseSteps(relearning) != null
     AlertDialog(
@@ -172,7 +173,12 @@ private fun QueueOptionsDialog(
                 OutlinedTextField(relearning, { relearning = it }, label = { Text("Relearning steps") }, singleLine = true)
                 OutlinedTextField(ahead, { ahead = it }, label = { Text("Learn ahead (0–1440 min)") }, singleLine = true)
                 Text("Order after due learning cards")
-                listOf("REVIEWS_FIRST" to "Reviews first", "NEW_FIRST" to "New cards first", "MIXED" to "Alternate reviews and new cards").forEach { (key, label) ->
+                QueueOrder.entries.forEach { key ->
+                    val label = when (key) {
+                        QueueOrder.REVIEWS_FIRST -> "Reviews first"
+                        QueueOrder.NEW_FIRST -> "New cards first"
+                        QueueOrder.MIXED -> "Alternate reviews and new cards"
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { order = key }) {
                         RadioButton(selected = order == key, onClick = null)
                         Text(label, Modifier.padding(8.dp))

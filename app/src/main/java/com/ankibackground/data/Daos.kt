@@ -32,6 +32,8 @@ data class StudyCounts(
     val preparedNew: Int
 )
 
+data class LibraryClockBoundary(val lastDue: Long?, val lastLearningDue: Long?)
+
 data class AudioStudyCandidate(
     @Embedded val card: CardEntity,
     val dueNow: Boolean,
@@ -83,6 +85,14 @@ interface CardDao {
     @Query("SELECT * FROM cards WHERE sourceKey = :sourceKey")
     suspend fun bySourceKey(sourceKey: String): CardEntity?
 
+    @Query(
+        "SELECT (SELECT MAX(due) FROM cards WHERE deckId = :deckId AND suspended = 0 " +
+            "AND fsrsState != 0 AND due <= :now) AS lastDue, " +
+            "(SELECT MAX(due) FROM cards WHERE deckId = :deckId AND suspended = 0 " +
+            "AND $LEARNING AND due <= :aheadLimit) AS lastLearningDue"
+    )
+    suspend fun libraryClockBoundary(deckId: Long, now: Long, aheadLimit: Long): LibraryClockBoundary
+
     @Query("SELECT MIN(due) FROM cards WHERE deckId = :deckId AND fsrsState != 0 AND NOT suspended AND due > :now")
     fun observeNextRepeat(deckId: Long, now: Long): Flow<Long?>
 
@@ -91,29 +101,30 @@ interface CardDao {
 
     @Query(
         "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND $DUE_NOW " +
-            "ORDER BY CASE WHEN $LEARNING AND due <= :now THEN 0 ELSE 1 END, due, sortIndex, id LIMIT 1 OFFSET :offset"
+            "ORDER BY CASE WHEN $LEARNING AND due <= :now THEN 0 ELSE 1 END, due, sortIndex, id LIMIT :limit OFFSET :offset"
     )
-    suspend fun nextPreparedDue(
-        now: Long, dayStart: Long, nextDayStart: Long, signature: String?, offset: Int = 0
-    ): CardEntity?
+    suspend fun preparedDueCandidates(
+        now: Long, dayStart: Long, nextDayStart: Long, signature: String?, limit: Int, offset: Int
+    ): List<CardEntity>
 
     @Query(
         "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND suspended = 0 AND fsrsState = 0 " +
-            "ORDER BY sortIndex, id LIMIT 1 OFFSET :offset"
+            "ORDER BY sortIndex, id LIMIT :limit OFFSET :offset"
     )
-    suspend fun nextPreparedNew(signature: String?, offset: Int = 0): CardEntity?
+    suspend fun preparedNewCandidates(signature: String?, limit: Int, offset: Int): List<CardEntity>
 
     @Query(
         "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND $LEARN_AHEAD " +
-            "ORDER BY id = :justReviewedId, due, sortIndex, id LIMIT 1 OFFSET :offset"
+            "ORDER BY id = :justReviewedId, due, sortIndex, id LIMIT :limit OFFSET :offset"
     )
-    suspend fun nextPreparedLearning(
+    suspend fun preparedLearningCandidates(
         learnAheadLimit: Long,
         nextDayStart: Long,
         signature: String?,
         justReviewedId: Long?,
-        offset: Int = 0
-    ): CardEntity?
+        limit: Int,
+        offset: Int
+    ): List<CardEntity>
 
     @Query(
         "SELECT EXISTS(SELECT 1 FROM cards WHERE $ACTIVE_DECK " +

@@ -7,7 +7,6 @@ import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.srs.ScheduledCard
 import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
-import kotlinx.serialization.Serializable
 import java.time.temporal.ChronoUnit
 import kotlin.math.ceil
 
@@ -49,18 +48,4 @@ internal fun ScheduledCard.intervalFrom(now: Long): RatingInterval {
         ).filterNotNull().joinToString(" ")
     }
     return RatingInterval(due, label)
-}
-
-@Serializable
-internal data class ReviewScheduleBefore(
-    val step: Int?,
-    val lastReview: Long?,
-    val reps: Int,
-    val lapses: Int,
-    val introducedOn: String?,
-    val updatedAt: Long
-) {
-    constructor(card: CardEntity) : this(
-        card.fsrsStep, card.lastReview, card.reps, card.lapses, card.introducedOn, card.updatedAt
-    )
 }

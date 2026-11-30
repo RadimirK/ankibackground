@@ -9,6 +9,24 @@ const val RECORDED_AUDIO_SIGNATURE = "recorded-v1"
 internal const val CACHED_AUDIO_SIGNATURE = "use-cached-audio"
 const val DEFAULT_DESIRED_RETENTION_PERCENT = 90
 
+enum class QueueOrder(val storageKey: String) {
+    REVIEWS_FIRST("REVIEWS_FIRST"),
+    NEW_FIRST("NEW_FIRST"),
+    MIXED("MIXED");
+
+    companion object {
+        fun fromStorage(key: String): QueueOrder = entries.find { it.storageKey == key } ?: REVIEWS_FIRST
+    }
+}
+
+enum class CardStudyState(val storageCode: Int) {
+    NEW(0), LEARNING(1), REVIEW(2), RELEARNING(3);
+
+    companion object {
+        fun fromCode(code: Int): CardStudyState? = entries.find { it.storageCode == code }
+    }
+}
+
 /**
  * A single imported card. Content fields are refreshed on re-import; all fsrs* fields and
  * review history are preserved.
@@ -61,7 +79,8 @@ data class CardEntity(
     @ColumnInfo(defaultValue = "0") val suspended: Boolean = false,
     @ColumnInfo(defaultValue = "NULL") val audioPreparationError: String? = null
 ) {
-    val isNew: Boolean get() = fsrsState == 0
+    val studyState: CardStudyState get() = CardStudyState.fromCode(fsrsState) ?: CardStudyState.LEARNING
+    val isNew: Boolean get() = studyState == CardStudyState.NEW
 }
 
 @Entity(tableName = "decks")
@@ -81,8 +100,10 @@ data class DeckEntity(
     val learningSteps: String? = null,
     val relearningSteps: String? = null,
     @ColumnInfo(defaultValue = "20") val learnAheadMinutes: Int = 20,
-    @ColumnInfo(defaultValue = "'REVIEWS_FIRST'") val newCardOrder: String = "REVIEWS_FIRST"
-)
+    @ColumnInfo(defaultValue = "'REVIEWS_FIRST'") val newCardOrder: String = QueueOrder.REVIEWS_FIRST.storageKey
+) {
+    val queueOrder: QueueOrder get() = QueueOrder.fromStorage(newCardOrder)
+}
 
 /**
  * One immutable presentation of a card. The primary key is generated when the card is first

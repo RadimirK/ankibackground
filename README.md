@@ -23,12 +23,12 @@ export ANDROID_HOME=$HOME/android-sdk     # или путь к вашему Andr
 
 Файл `local.properties` с жёстко заданным путем в репозиторий не входит: путь к SDK задаётся через `ANDROID_HOME` (при желании создайте `local.properties` с `sdk.dir=...`).
 
-Готовый APK лежит в `dist/AnkiBackground-1.0.6-debug.apk`. Он подписан отладочным ключом и пригоден для установки через `adb install -r` или боковую загрузку. Для публикации сгенерируйте собственный release-ключ.
+Готовый APK лежит в `dist/AnkiBackground-1.0.7-debug.apk`. Он подписан отладочным ключом и пригоден для установки через `adb install -r` или боковую загрузку. Для публикации сгенерируйте собственный release-ключ.
 
 Установка:
 
 ```bash
-adb install -r dist/AnkiBackground-1.0.6-debug.apk
+adb install -r dist/AnkiBackground-1.0.7-debug.apk
 ```
 
 ## Первый запуск
@@ -79,6 +79,12 @@ adb install -r dist/AnkiBackground-1.0.6-debug.apk
 
 ```bash
 ./gradlew :app:testDebugUnitTest
+```
+
+Переход от Good к следующей карточке можно измерить отдельно. Тест использует колоду на 1 500 карточек, повторяет замер с отсутствующими записями у первых 100 кандидатов и выводит время, количество SQL-команд и проверок готовности аудио.
+
+```bash
+./gradlew :app:testDebugUnitTest --tests '*SessionQueueBenchmarkTest' --rerun-tasks --info
 ```
 
 Проверка импорта обоих реальных архивов из корня проекта:

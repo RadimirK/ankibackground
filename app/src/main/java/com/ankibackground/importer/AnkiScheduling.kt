@@ -1,5 +1,7 @@
 package com.ankibackground.importer
 
+import com.ankibackground.data.CardStudyState
+import com.ankibackground.data.CardStudyState.*
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.ReviewEntity
 import com.ankibackground.srs.StudyDay
@@ -12,10 +14,7 @@ import kotlin.math.exp
 import kotlin.math.expm1
 import kotlin.math.pow
 
-private const val NEW = 0
-private const val LEARNING = 1
-private const val REVIEW = 2
-private const val RELEARNING = 3
+private const val LEARNING_QUEUE = 1
 private const val SUSPENDED_QUEUE = -1
 private const val DAY_LEARNING_QUEUE = 3
 private const val LEARNING_LOG = 0
@@ -63,7 +62,7 @@ internal data class AnkiCardSchedule(
 ) {
     val sortPosition: Int?
         get() = data?.optInt("pos", -1)?.takeIf { it >= 0 }
-            ?: due.takeIf { type == NEW && it in 0..Int.MAX_VALUE.toLong() }?.toInt()
+            ?: due.takeIf { type == NEW.storageCode && it in 0..Int.MAX_VALUE.toLong() }?.toInt()
 
     fun applyTo(
         card: CardEntity,
@@ -73,20 +72,20 @@ internal data class AnkiCardSchedule(
         relearningSteps: Int,
         historicalRetention: Double
     ): CardEntity {
-        val state = when (type) {
+        val importedState = CardStudyState.fromCode(type) ?: NEW
+        val state = when (importedState) {
             REVIEW -> when {
                 // In scheduler v1 a lapsed review remains a review-type card in a learning queue.
-                calendar.schedulerVersion == 1 && (queue == LEARNING || queue == DAY_LEARNING_QUEUE) &&
+                calendar.schedulerVersion == 1 && (queue == LEARNING_QUEUE || queue == DAY_LEARNING_QUEUE) &&
                     !filtered -> RELEARNING
                 else -> REVIEW
             }
-            LEARNING, RELEARNING -> type
-            else -> NEW
+            NEW, LEARNING, RELEARNING -> importedState
         }
         val stepCount = when (state) {
             LEARNING -> learningSteps
             RELEARNING -> relearningSteps
-            else -> 0
+            NEW, REVIEW -> 0
         }
         val step = if (stepCount > 0) {
             val left = remainingSteps?.rem(1_000)?.takeIf { it > 0 } ?: stepCount
@@ -108,7 +107,7 @@ internal data class AnkiCardSchedule(
         val memory = if (state == NEW) null else readMemory()
             ?: estimateMemory(interval, easeFactor, historicalRetention)
         return card.copy(
-            fsrsState = state,
+            fsrsState = state.storageCode,
             fsrsStep = step,
             stability = memory?.first,
             difficulty = memory?.second,
@@ -180,8 +179,8 @@ internal data class AnkiReview(
             rating = normalizedGrade(calendar.schedulerVersion),
             wasNew = before == NEW,
             studyDay = calendar.studyDay(ratedAt),
-            stateBefore = before,
-            stateAfter = after,
+            stateBefore = before.storageCode,
+            stateAfter = after.storageCode,
             stabilityBefore = null,
             stabilityAfter = null,
             difficultyBefore = previous?.recordedDifficulty(),
@@ -198,7 +197,7 @@ internal data class AnkiReview(
     private fun recordedDifficulty(): Double? = easeFactor.takeIf { it in 100..1_100 }
         ?.let { (it / 1_000.0 - 0.1) * 9.0 + 1.0 }
 
-    private fun stateBefore(first: Boolean): Int = when (kind) {
+    private fun stateBefore(first: Boolean): CardStudyState = when (kind) {
         LEARNING_LOG -> if (first) NEW else LEARNING
         REVIEW_LOG, FILTERED_LOG -> REVIEW
         RELEARNING_LOG -> RELEARNING

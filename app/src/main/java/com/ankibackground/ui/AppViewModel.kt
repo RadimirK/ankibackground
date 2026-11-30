@@ -13,8 +13,10 @@ import com.ankibackground.audio.TtsState
 import com.ankibackground.audio.isCardAudioReady
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.DeckEntity
+import com.ankibackground.data.LibraryClockBoundary
 import com.ankibackground.data.ImportStateEntity
 import com.ankibackground.data.MAX_DAILY_NEW_LIMIT
+import com.ankibackground.data.QueueOrder
 import com.ankibackground.data.SessionStateEntity
 import com.ankibackground.data.StudyCounts
 import com.ankibackground.data.VolumeKeyAction
@@ -25,7 +27,12 @@ import com.ankibackground.session.SessionSnapshot
 import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.srs.FsrsWeights
 import com.ankibackground.srs.QueuePolicy
+import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,6 +41,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -74,6 +84,13 @@ private data class LibraryBase(
     val nextRepeatAt: Long?
 )
 
+private data class LibraryRefreshKey(
+    val zone: ZoneId,
+    val studyDay: LocalDate,
+    val boundary: LibraryClockBoundary?,
+    val audioDirectoryTimes: List<Long>
+)
+
 private data class LibraryExtra(
     val session: SessionStateEntity?,
     val importState: ImportStateEntity?,
@@ -85,21 +102,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val graph = (application as App).graph
     private val context: Context = application.applicationContext
 
-    private val nowFlow = MutableStateFlow(System.currentTimeMillis())
     private val signatureFlow = combine(graph.tts.state, graph.settings.settings) { tts, settings ->
         graph.tts.studyAudioSignature(tts, settings)
     }.distinctUntilChanged()
-    private val baseFlow = combine(nowFlow, signatureFlow, graph.importDao().observeDeck()) { now, signature, deck ->
-        Triple(now, signature, deck)
-    }.flatMapLatest { (now, signature, deck) ->
+    private val baseFlow = combine(signatureFlow, graph.importDao().observeDeck()) { signature, deck ->
+        signature to deck
+    }.flatMapLatest { (signature, deck) ->
         val cards = graph.cardDao()
-        combine(
-            QueuePolicy.observeStudyCounts(cards, now, signature, deck?.id, deck?.learnAheadMinutes ?: 20) {
-                graph.store.isCardAudioReady(it, signature)
-            },
-            deck?.let { cards.observeNextRepeat(it.id, now) } ?: flowOf(null),
-            graph.settings.settings
-        ) { counts, nextRepeatAt, settings -> LibraryBase(deck, counts, signature, settings, nextRepeatAt) }
+        val ahead = deck?.learnAheadMinutes ?: 20
+        val clock = flow {
+            while (currentCoroutineContext().isActive) {
+                val now = System.currentTimeMillis()
+                val zone = ZoneId.systemDefault()
+                val boundary = deck?.let {
+                    cards.libraryClockBoundary(it.id, now, now + ahead.coerceIn(0, 1440) * 60_000L)
+                }
+                val key = LibraryRefreshKey(zone, StudyDay.date(now, zone), boundary, graph.store.directoryModificationTimes())
+                emit(now to key)
+                delay(30_000)
+            }
+        }.flowOn(Dispatchers.IO)
+        // Room already signals content changes. Only restart the file scan on a clock tick
+        // when scheduling eligibility or the contents of the audio directories have changed.
+        clock.distinctUntilChangedBy { it.second }.flatMapLatest { (now, _) ->
+            combine(
+                QueuePolicy.observeStudyCounts(cards, now, signature, deck?.id, ahead) {
+                    graph.store.isCardAudioReady(it, signature)
+                },
+                deck?.let { cards.observeNextRepeat(it.id, now) } ?: flowOf(null),
+                graph.settings.settings
+            ) { counts, nextRepeatAt, settings -> LibraryBase(deck, counts, signature, settings, nextRepeatAt) }
+        }
     }
     private val extraFlow = combine(
         graph.sessionDao().observe(),
@@ -151,12 +184,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val voiceCheckStatus = _voiceCheckStatus.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            while (isActive) {
-                delay(30_000)
-                nowFlow.value = System.currentTimeMillis()
-            }
-        }
         viewModelScope.launch {
             graph.tts.ensureReady()
         }
@@ -280,8 +307,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun setQueueOptions(deckId: Long, learning: String, relearning: String, ahead: Int, order: String) = viewModelScope.launch {
-        graph.importDao().setQueueOptions(deckId, learning, relearning, ahead, order)
+    fun setQueueOptions(deckId: Long, learning: String, relearning: String, ahead: Int, order: QueueOrder) = viewModelScope.launch {
+        graph.importDao().setQueueOptions(deckId, learning, relearning, ahead, order.storageKey)
     }
 
     fun setFsrsWeights(deckId: Long, weights: String?) = viewModelScope.launch {

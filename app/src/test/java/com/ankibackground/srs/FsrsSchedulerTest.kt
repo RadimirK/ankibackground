@@ -1,5 +1,7 @@
 package com.ankibackground.srs
 
+import com.ankibackground.data.QueueOrder
+import com.ankibackground.data.CardStudyState
 import com.ankibackground.data.CardEntity
 import io.github.openspacedrepetition.Rating
 import java.time.Instant
@@ -48,6 +50,20 @@ class FsrsSchedulerTest {
     )
 
     @Test
+    fun storageValuesRemainCompatibleWithExistingCardsAndDecks() {
+        assertEquals(listOf(0, 1, 2, 3), CardStudyState.entries.map { it.storageCode })
+        for (state in CardStudyState.entries) {
+            assertEquals(state, card(state = state.storageCode).studyState)
+        }
+        assertEquals(CardStudyState.LEARNING, card(state = 99).studyState)
+        assertEquals(listOf("REVIEWS_FIRST", "NEW_FIRST", "MIXED"), QueueOrder.entries.map { it.storageKey })
+        for (order in QueueOrder.entries) {
+            assertEquals(order, QueueOrder.fromStorage(order.storageKey))
+        }
+        assertEquals(QueueOrder.REVIEWS_FIRST, QueueOrder.fromStorage("unknown"))
+    }
+
+    @Test
     fun ankiRustReferenceForOverdueAgainGoodGoodHistory() {
         // FSRS engine pinned by Anki 26.09.4: upstream v6.6.2 inference.rs::test_next_states.
         // Its 19-weight test preset expands with w19=0 and decay=0.5 in check_and_fill_parameters.
@@ -59,14 +75,14 @@ class FsrsSchedulerTest {
         for ((days, rating) in listOf(0 to Rating.AGAIN, 1 to Rating.GOOD, 3 to Rating.GOOD, 8 to Rating.GOOD)) {
             now += days * 86_400_000L
             val result = FsrsScheduler.schedule(current, rating, now, fsrsWeights = weights, zone = utc)
-            current = current.copy(fsrsState = result.state, fsrsStep = result.step, stability = result.stability,
+            current = current.copy(fsrsState = result.state.storageCode, fsrsStep = result.step, stability = result.stability,
                 difficulty = result.difficulty, lastReview = result.lastReview, reps = result.reps, due = result.due)
         }
         now += 21 * 86_400_000L
         val good = FsrsScheduler.schedule(current, Rating.GOOD, now, fsrsWeights = weights, zone = utc)
         assertEquals(31.722992, good.stability!!, 0.0001)
         assertEquals(7.382128, good.difficulty!!, 0.0001)
-        assertEquals(2, good.state)
+        assertEquals(CardStudyState.REVIEW, good.state)
         assertEquals(now + 32 * 86_400_000L, good.due)
     }
 
@@ -76,7 +92,7 @@ class FsrsSchedulerTest {
         val first = FsrsScheduler.schedule(card(), Rating.AGAIN, now, zone = utc, learningSteps = "0.5 5")
         assertEquals(now + 30_000, first.due)
         val graduate = FsrsScheduler.schedule(card(), Rating.GOOD, now, zone = utc, learningSteps = "")
-        assertEquals(2, graduate.state)
+        assertEquals(CardStudyState.REVIEW, graduate.state)
         val relearn = FsrsScheduler.schedule(card(state = 2, stability = 4.0, difficulty = 5.0,
             lastReview = now - 86_400_000), Rating.AGAIN, now, zone = utc, relearningSteps = "4")
         assertEquals(now + 240_000, relearn.due)
@@ -85,7 +101,7 @@ class FsrsSchedulerTest {
     @Test
     fun newCardGoodThenGoodThenAgainHasDeterministicSchedule() {
         val first = FsrsScheduler.schedule(card(), Rating.GOOD, t0, zone = utc)
-        assertEquals(1, first.state)
+        assertEquals(CardStudyState.LEARNING, first.state)
         assertEquals(1, first.step)
         assertEquals(2.3065, first.stability!!, 1e-9)
         assertEquals(2.118103970459015, first.difficulty!!, 1e-9)
@@ -94,7 +110,7 @@ class FsrsSchedulerTest {
         assertEquals(1, first.reps)
 
         val secondCard = card(
-            state = first.state,
+            state = first.state.storageCode,
             step = first.step,
             stability = first.stability,
             difficulty = first.difficulty,
@@ -103,7 +119,7 @@ class FsrsSchedulerTest {
             reps = first.reps
         )
         val second = FsrsScheduler.schedule(secondCard, Rating.GOOD, first.due, zone = utc)
-        assertEquals(2, second.state)
+        assertEquals(CardStudyState.REVIEW, second.state)
         assertNull(second.step)
         assertEquals(2.3065, second.stability!!, 1e-9)
         assertEquals(2.1112142357853942, second.difficulty!!, 1e-9)
@@ -111,7 +127,7 @@ class FsrsSchedulerTest {
         assertEquals(2, second.reps)
 
         val thirdCard = card(
-            state = second.state,
+            state = second.state.storageCode,
             step = second.step,
             stability = second.stability,
             difficulty = second.difficulty,
@@ -120,7 +136,7 @@ class FsrsSchedulerTest {
             reps = second.reps
         )
         val third = FsrsScheduler.schedule(thirdCard, Rating.AGAIN, second.due, zone = utc)
-        assertEquals(3, third.state)
+        assertEquals(CardStudyState.RELEARNING, third.state)
         assertEquals(0, third.step)
         assertEquals(0.6077016626638644, third.stability!!, 1e-9)
         assertEquals(7.392238132342694, third.difficulty!!, 1e-9)
@@ -133,11 +149,11 @@ class FsrsSchedulerTest {
     fun learningStepCrossingRolloverIsDueAtTheNextStudyDayAndUsesOneElapsedDay() {
         val beforeRollover = time("2024-01-02T03:55:00Z")
         val first = FsrsScheduler.schedule(card(), Rating.GOOD, beforeRollover, zone = utc)
-        assertEquals(1, first.state)
+        assertEquals(CardStudyState.LEARNING, first.state)
         assertEquals(time("2024-01-02T04:00:00Z"), first.due)
 
         val learningCard = card(
-            state = first.state,
+            state = first.state.storageCode,
             step = first.step,
             stability = first.stability,
             difficulty = first.difficulty,
@@ -146,7 +162,7 @@ class FsrsSchedulerTest {
             reps = first.reps
         )
         val graduated = FsrsScheduler.schedule(learningCard, Rating.GOOD, first.due, zone = utc)
-        assertEquals(2, graduated.state)
+        assertEquals(CardStudyState.REVIEW, graduated.state)
         assertEquals(7.315300744077282, graduated.stability!!, 1e-9)
         assertEquals(time("2024-01-09T04:00:00Z"), graduated.due)
         assertEquals(first.due, graduated.lastReview)
@@ -197,7 +213,7 @@ class FsrsSchedulerTest {
             reps = 4
         )
         val scheduled = FsrsScheduler.schedule(reviewCard, Rating.AGAIN, t0)
-        assertEquals(3, scheduled.state)
+        assertEquals(CardStudyState.RELEARNING, scheduled.state)
         assertEquals(0, scheduled.step)
         assertEquals(1, scheduled.lapses)
         assertEquals(5, scheduled.reps)
@@ -216,13 +232,13 @@ class FsrsSchedulerTest {
         ).copy(lapses = 1)
 
         val again = FsrsScheduler.schedule(relearningCard, Rating.AGAIN, t0, zone = utc)
-        assertEquals(3, again.state)
+        assertEquals(CardStudyState.RELEARNING, again.state)
         assertEquals(0, again.step)
         assertEquals(t0 + 10 * 60 * 1000L, again.due)
         assertEquals(1, again.lapses)
 
         val good = FsrsScheduler.schedule(relearningCard, Rating.GOOD, t0, zone = utc)
-        assertEquals(2, good.state)
+        assertEquals(CardStudyState.REVIEW, good.state)
         assertNull(good.step)
         assertEquals(time("2023-11-15T04:00:00Z"), good.due)
         assertEquals(1, good.lapses)

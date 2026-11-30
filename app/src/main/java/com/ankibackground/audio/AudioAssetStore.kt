@@ -29,6 +29,9 @@ class AudioAssetStore(context: Context) {
     private val audioDirs = listOf(mediaDir, legacyMediaDir, ttsDir)
     private val wavValidation = LruCache<File, WavValidation>(4096)
 
+    // Imports and TTS preparation publish completed files by moving them into these directories.
+    internal fun directoryModificationTimes(): List<Long> = audioDirs.map { it.lastModified() }
+
     fun absolute(relativePath: String?): File? {
         if (relativePath.isNullOrBlank()) return null
         val file = File(root, relativePath).absoluteFile

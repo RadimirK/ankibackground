@@ -2,7 +2,9 @@ package com.ankibackground.srs
 
 import com.ankibackground.data.CardDao
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.CardStudyState
 import com.ankibackground.data.DeckEntity
+import com.ankibackground.data.QueueOrder
 import com.ankibackground.data.StudyCounts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -11,7 +13,7 @@ import kotlinx.coroutines.flow.flowOn
 import java.time.ZoneId
 
 object QueuePolicy {
-
+    private const val CANDIDATE_BATCH_SIZE = 32
 
     /**
      * Show due learning and reviews before new cards. When those run out, show learning cards
@@ -26,41 +28,54 @@ object QueuePolicy {
         usableAudio: suspend (CardEntity) -> Boolean = { true }
     ): CardEntity? {
         val deck = cards.queueDeck()
+        val order = deck?.queueOrder ?: QueueOrder.REVIEWS_FIRST
         val day = StudyWindow(now, deck?.learnAheadMinutes ?: 20)
-        val due = firstUsable(usableAudio) {
-            cards.nextPreparedDue(now, day.start, day.nextStart, audioSignature, it)
+        val due = firstUsable(usableAudio) { limit, offset ->
+            cards.preparedDueCandidates(now, day.start, day.nextStart, audioSignature, limit, offset)
         }
-        val lastWasNew = if (deck?.newCardOrder == "MIXED") cards.lastGradeWasNew() else null
-        if (due != null && (due.fsrsState != 2 || reviewsFirst(deck, lastWasNew))) return due
+        val lastWasNew = if (order == QueueOrder.MIXED) cards.lastGradeWasNew() else null
+        if (due != null && (due.studyState != CardStudyState.REVIEW || reviewsFirst(order, lastWasNew))) return due
         if (remainingNew(dailyNewLimit, cards.introducedOn(day.key, day.start, day.nextStart)) > 0) {
-            firstUsable(usableAudio) { cards.nextPreparedNew(audioSignature, it) }?.let { return it }
+            firstUsable(usableAudio) { limit, offset ->
+                cards.preparedNewCandidates(audioSignature, limit, offset)
+            }?.let { return it }
         }
-        return due ?: firstUsable(usableAudio) {
-            cards.nextPreparedLearning(day.learnAheadLimit, day.nextStart, audioSignature, justReviewedId, it)
+        return due ?: firstUsable(usableAudio) { limit, offset ->
+            cards.preparedLearningCandidates(
+                day.learnAheadLimit, day.nextStart, audioSignature, justReviewedId, limit, offset
+            )
         }
     }
 
     private suspend fun firstUsable(
         usableAudio: suspend (CardEntity) -> Boolean,
-        load: suspend (Int) -> CardEntity?
+        load: suspend (limit: Int, offset: Int) -> List<CardEntity>
     ): CardEntity? {
         var offset = 0
+        // Most selections use the first row. Fetch larger pages once a file check fails.
+        var limit = 1
         while (true) {
-            val card = load(offset++) ?: return null
-            if (usableAudio(card)) return card
+            val candidates = load(limit, offset)
+            for (card in candidates) {
+                if (usableAudio(card)) return card
+            }
+            if (candidates.size < limit) return null
+            offset += candidates.size
+            limit = CANDIDATE_BATCH_SIZE
         }
     }
 
-    private fun reviewsFirst(deck: DeckEntity?, lastWasNew: Boolean?): Boolean =
-        when (deck?.newCardOrder) {
-            "NEW_FIRST" -> false
-            "MIXED" -> lastWasNew != false
-            else -> true
+    private fun reviewsFirst(order: QueueOrder, lastWasNew: Boolean?): Boolean =
+        when (order) {
+            QueueOrder.NEW_FIRST -> false
+            QueueOrder.MIXED -> lastWasNew != false
+            QueueOrder.REVIEWS_FIRST -> true
         }
 
     internal suspend fun preparationOrder(
         cards: CardDao, now: Long, dailyNewLimit: Int, deck: DeckEntity?
     ): List<CardEntity> {
+        val order = deck?.queueOrder ?: QueueOrder.REVIEWS_FIRST
         val day = StudyWindow(now, deck?.learnAheadMinutes ?: 20)
         val newLimit = remainingNew(
             dailyNewLimit, cards.introducedOn(day.key, day.start, day.nextStart)
@@ -70,17 +85,20 @@ object QueuePolicy {
         )
         val (due, later) = candidates.partition { it.dueNow }
         val orderedDue = due.map { it.card }.sortedWith(
-            compareBy<CardEntity> { (it.fsrsState != 1 && it.fsrsState != 3) || it.due > now }
+            compareBy<CardEntity> {
+                val state = CardStudyState.fromCode(it.fsrsState)
+                (state != CardStudyState.LEARNING && state != CardStudyState.RELEARNING) || it.due > now
+            }
                 .thenBy { it.due }.thenBy { it.sortIndex }.thenBy { it.id }
         )
         val (new, laterReviews) = later.partition { it.card.isNew && !it.card.suspended }
         val (ahead, future) = laterReviews.partition { it.learnAhead }
         val eligibleNew = ArrayDeque(new.take(newLimit).map { it.card })
         val reviews = ArrayDeque(orderedDue)
-        var lastWasNew = if (deck?.newCardOrder == "MIXED") cards.lastGradeWasNew() else null
+        var lastWasNew = if (order == QueueOrder.MIXED) cards.lastGradeWasNew() else null
         val ready = buildList {
             while (reviews.isNotEmpty() && eligibleNew.isNotEmpty()) {
-                val next = if (reviews.first().fsrsState != 2 || reviewsFirst(deck, lastWasNew)) {
+                val next = if (reviews.first().studyState != CardStudyState.REVIEW || reviewsFirst(order, lastWasNew)) {
                     reviews.removeFirst()
                 } else {
                     eligibleNew.removeFirst()

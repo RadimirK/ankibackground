@@ -7,25 +7,29 @@ import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.CardStudyState
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.SettingsRepository
 import com.ankibackground.data.Side
-import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.data.VolumeKeyAction
 import com.ankibackground.data.VolumeKeyBindings
 import com.ankibackground.data.VolumeKeyGesture
+import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.srs.QueuePolicy
 import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -53,7 +57,8 @@ class SessionEngineTest {
     @Volatile
     private var audioSignature: String? = "current-audio"
 
-    private val playedOrders = Channel<Pair<Side, PlaybackOrder?>>(Channel.UNLIMITED)
+    private val commandJobs = Channel<Job>(Channel.UNLIMITED)
+    private val resolvedOrders = Channel<Pair<Side, PlaybackOrder?>>(Channel.UNLIMITED)
 
     private val audio = object : SessionAudio {
         override fun currentSignature(settings: AppSettings): String? = audioSignature
@@ -64,20 +69,28 @@ class SessionEngineTest {
             playExamples: Boolean,
             order: PlaybackOrder?
         ): List<File> {
-            playedOrders.trySend(side to order)
-            return listOf(File("test.mp3"))
+            resolvedOrders.trySend(side to order)
+            return listOf(File("${side.name}.mp3"))
         }
 
         override fun finishFile(manual: Boolean, ttsRate: Float): File? = null
     }
 
     private class FakePlayer : AudioPlayer {
-        @Volatile var playCount = 0
-        var lastFiles: List<File> = emptyList()
+        private val played = Channel<List<File>>(Channel.UNLIMITED)
+
         override fun play(files: List<File>, onEnded: () -> Unit, onError: (String) -> Unit) {
-            playCount++
-            lastFiles = files
+            check(played.trySend(files).isSuccess)
         }
+
+        suspend fun awaitSide(side: Side) {
+            assertEquals(listOf(File("${side.name}.mp3")), withTimeout(10_000) { played.receive() })
+        }
+
+        fun assertNoPlayback() {
+            assertTrue("Unexpected playback", played.tryReceive().isFailure)
+        }
+
         override fun stop() = Unit
         override fun release() = Unit
         override val isPlaying: Boolean get() = false
@@ -89,7 +102,7 @@ class SessionEngineTest {
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         settings = SettingsRepository(context)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        engine = SessionEngine(db, settings, audio, scope) { now }
+        engine = newEngine()
         player = FakePlayer()
         engine.attachPlayer(player)
 
@@ -114,9 +127,36 @@ class SessionEngineTest {
         }
     }
 
+    @After
+    fun tearDown() = runBlocking {
+        scope.coroutineContext[Job]?.cancelAndJoin()
+        db.close()
+    }
+
+    private fun newEngine() = SessionEngine(
+        db, settings, audio, scope,
+        onCommandLaunched = { check(commandJobs.trySend(it).isSuccess) },
+        nowMillis = { now }
+    )
+
+    private suspend fun awaitCommands() {
+        val commands = generateSequence { commandJobs.tryReceive().getOrNull() }.toList()
+        withTimeout(10_000) { commands.joinAll() }
+        assertTrue("A session command failed", commands.none { it.isCancelled })
+    }
+
+    private suspend fun awaitSettings() {
+        val saved = settings.current()
+        withTimeout(10_000) { engine.cachedSettings.first { it == saved } }
+    }
+
     private suspend fun await(
+        target: SessionEngine = engine,
         predicate: (SessionSnapshot) -> Boolean
-    ): SessionSnapshot = withTimeout(10_000) { engine.state.first(predicate) }
+    ): SessionSnapshot {
+        awaitCommands()
+        return target.state.value.also { assertTrue("Unexpected session state: $it", predicate(it)) }
+    }
 
     private suspend fun introducedToday() =
         QueuePolicy.observeStudyCounts(db.cardDao(), now, audioSignature).first().introducedToday
@@ -129,7 +169,8 @@ class SessionEngineTest {
         engine.reveal(question.presentationId)
         val answer = await { it.phase == Phase.ANSWER }
         assertEquals(question.presentationId, answer.presentationId)
-        assertNotEquals(0, player.playCount)
+        player.awaitSide(Side.QUESTION)
+        player.awaitSide(Side.ANSWER)
 
         // Two deliveries of the same command, as produced by a duplicated notification tap.
         engine.grade(answer.presentationId, Rating.GOOD)
@@ -138,7 +179,6 @@ class SessionEngineTest {
         val next = await {
             it.phase == Phase.QUESTION && it.presentationId != answer.presentationId
         }
-        delay(250) // allow the second command to finish and be rejected
         assertEquals(1, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
         assertEquals(1, db.cardDao().byId(question.cardId!!)!!.reps)
         assertNotEquals(answer.presentationId, next.presentationId)
@@ -220,7 +260,7 @@ class SessionEngineTest {
     fun restoredFinalGradeCanBeUndoneAndReturnsTheReviewScheduleExactly() = runBlocking {
         val cards = db.cardDao()
         val original = checkNotNull(cards.bySourceKey("guid-1:0")).copy(
-            fsrsState = 2,
+            fsrsState = CardStudyState.REVIEW.storageCode,
             stability = 6.0,
             difficulty = 5.0,
             due = now - 1,
@@ -243,16 +283,16 @@ class SessionEngineTest {
         assertEquals(cards.byId(original.id)?.due, finished.nextRepeatAt)
         engine.detachPlayer()
 
-        val restarted = SessionEngine(db, settings, audio, scope) { now }
+        val restarted = newEngine()
         restarted.attachPlayer(FakePlayer())
         restarted.restoreResult()
-        val restored = withTimeout(10_000) { restarted.state.first { it.phase == Phase.FINISHED } }
+        val restored = await(restarted) { it.phase == Phase.FINISHED }
         assertEquals(1, restored.reviewed)
         assertEquals(1, restored.good)
         assertEquals(finished.nextRepeatAt, restored.nextRepeatAt)
         assertNotEquals(finished.controlId, restored.controlId)
         restarted.onControl(SessionControl.UNDO, restored.controlId)
-        val undone = withTimeout(10_000) { restarted.state.first { it.phase == Phase.ANSWER } }
+        val undone = await(restarted) { it.phase == Phase.ANSWER }
         assertEquals(0, undone.reviewed)
         assertEquals(0, undone.good)
         assertEquals(original, cards.byId(original.id))
@@ -268,9 +308,8 @@ class SessionEngineTest {
         val question = await { it.phase == Phase.QUESTION }
         engine.reveal(question.presentationId)
         await { it.phase == Phase.ANSWER }
-        withTimeout(10_000) {
-            while (player.playCount < 2) delay(5)
-        }
+        player.awaitSide(Side.QUESTION)
+        player.awaitSide(Side.ANSWER)
 
         focusGranted = false
         engine.onAudioInterrupted()
@@ -278,16 +317,14 @@ class SessionEngineTest {
         assertEquals(Side.ANSWER, paused.side)
         engine.resumeSession()
         await { it.phase == Phase.PAUSED && it.message.orEmpty().contains("busy") }
-        assertEquals(2, player.playCount)
+        player.assertNoPlayback()
         assertTrue(db.sessionDao().get()!!.paused)
 
         focusGranted = true
         engine.resumeSession()
         val resumed = await { it.phase == Phase.ANSWER }
         assertEquals(question.presentationId, resumed.presentationId)
-        withTimeout(10_000) {
-            while (player.playCount < 3) delay(5)
-        }
+        player.awaitSide(Side.ANSWER)
         assertFalse(db.sessionDao().get()!!.paused)
     }
 
@@ -307,16 +344,13 @@ class SessionEngineTest {
             assertEquals("30 s", firstAnswer.ratingIntervals.getValue(Rating.AGAIN).label)
             assertEquals("8 min", firstAnswer.ratingIntervals.getValue(Rating.GOOD).label)
             engine.grade(firstAnswer.presentationId, Rating.EASY)
+            awaitCommands()
             assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
 
             settings.setFourRatingsEnabled(true)
             assertTrue(SettingsRepository(context).current().fourRatingsEnabled)
-            withTimeout(10_000) {
-                while (engine.state.value.phase == Phase.ANSWER) {
-                    engine.hardwareKeyTarget()?.let { engine.onHardwareKey(VolumeKeyGesture.UP_PRESS, it) }
-                    delay(30)
-                }
-            }
+            awaitSettings()
+            engine.onHardwareKey(VolumeKeyGesture.UP_PRESS, firstAnswer)
             val second = await { it.phase == Phase.QUESTION && it.presentationId != first.presentationId }
             assertEquals(1, second.hard)
             val hardReview = checkNotNull(db.reviewDao().byPresentation(firstAnswer.presentationId!!))
@@ -381,7 +415,7 @@ class SessionEngineTest {
         val cards = db.cardDao()
         val first = requireNotNull(cards.bySourceKey("guid-1:0"))
         val reviewCard = first.copy(
-            fsrsState = 2,
+            fsrsState = CardStudyState.REVIEW.storageCode,
             due = now - 1_000,
             lastReview = now - 20L * 24 * 60 * 60 * 1000,
             stability = 20.0,
@@ -542,25 +576,19 @@ class SessionEngineTest {
         audioSignature = "changed"
         engine.detachPlayer()
         val restartedPlayer = FakePlayer()
-        val restarted = SessionEngine(db, settings, audio, scope)
+        val restarted = newEngine()
         restarted.attachPlayer(restartedPlayer)
         restarted.startSession()
 
-        val restored = withTimeout(10_000) {
-            restarted.state.first { it.phase == Phase.PAUSED }
-        }
+        val restored = await(restarted) { it.phase == Phase.PAUSED }
         assertEquals(Side.ANSWER, restored.side)
         assertEquals(question.presentationId, restored.presentationId)
-        assertEquals(0, restartedPlayer.playCount)
+        restartedPlayer.assertNoPlayback()
 
         restarted.resumeSession()
-        val resumed = withTimeout(10_000) {
-            restarted.state.first { it.phase == Phase.ANSWER }
-        }
+        val resumed = await(restarted) { it.phase == Phase.ANSWER }
         assertEquals(question.presentationId, resumed.presentationId)
-        withTimeout(10_000) {
-            while (restartedPlayer.playCount == 0) delay(5)
-        }
+        restartedPlayer.awaitSide(Side.ANSWER)
     }
 
     @Test
@@ -578,24 +606,25 @@ class SessionEngineTest {
             engine.detachPlayer()
 
             val restartedPlayer = FakePlayer()
-            val restarted = SessionEngine(db, settings, audio, scope) { now }
+            val restarted = newEngine()
             restarted.attachPlayer(restartedPlayer)
             restarted.startSession()
-            val restored = withTimeout(10_000) { restarted.state.first { it.phase == Phase.PAUSED } }
+            val restored = await(restarted) { it.phase == Phase.PAUSED }
             assertEquals(side, restored.side)
             assertEquals(beforeDeath.presentationId, restored.presentationId)
             assertNotEquals(beforeDeath.controlId, restored.controlId)
-            assertEquals(0, restartedPlayer.playCount)
+            restartedPlayer.assertNoPlayback()
 
             restarted.resumeSession()
-            val resumed = withTimeout(10_000) { restarted.state.first { it.active && !it.paused } }
+            val resumed = await(restarted) { it.active && !it.paused }
+            restartedPlayer.awaitSide(side)
             assertEquals(side, resumed.side)
             assertEquals(beforeDeath.presentationId, resumed.presentationId)
             assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
             restarted.finishSession()
-            withTimeout(10_000) { restarted.state.first { it.phase == Phase.FINISHED } }
+            await(restarted) { it.phase == Phase.FINISHED }
             restarted.detachPlayer()
-            engine = SessionEngine(db, settings, audio, scope) { now }
+            engine = newEngine()
             engine.attachPlayer(FakePlayer())
         }
     }
@@ -603,7 +632,7 @@ class SessionEngineTest {
     @Test
     fun gradingTheLastCardFinishesTheSessionAndReleasesKeys() = runBlocking {
         settings.setSideButtonsEnabled(true)
-        delay(100)
+        awaitSettings()
         engine.startSession()
         repeat(6) { index ->
             val question = await { it.phase == Phase.QUESTION && it.presentationId != null }
@@ -627,7 +656,7 @@ class SessionEngineTest {
         val cards = db.cardDao()
         val first = requireNotNull(cards.bySourceKey("guid-1:0"))
         cards.update(first.copy(
-            fsrsState = 2,
+            fsrsState = CardStudyState.REVIEW.storageCode,
             due = now - 1,
             lastReview = now - 7 * 24 * 60 * 60_000L,
             stability = 5.0,
@@ -645,7 +674,7 @@ class SessionEngineTest {
         assertEquals(first.id, relearning.cardId)
         assertEquals(1, relearning.again)
         assertEquals(question.sessionStartedAt, relearning.sessionStartedAt)
-        assertEquals(3, cards.byId(first.id)?.fsrsState)
+        assertEquals(CardStudyState.RELEARNING, cards.byId(first.id)?.studyState)
         assertTrue(relearning.active)
 
         engine.reveal(relearning.presentationId)
@@ -653,7 +682,7 @@ class SessionEngineTest {
         engine.grade(relearning.presentationId, Rating.GOOD)
         val finished = await { it.phase == Phase.FINISHED }
         assertEquals(2, finished.reviewed)
-        assertEquals(2, cards.byId(first.id)?.fsrsState)
+        assertEquals(CardStudyState.REVIEW, cards.byId(first.id)?.studyState)
     }
 
     @Test
@@ -672,14 +701,14 @@ class SessionEngineTest {
 
             engine.startSession()
             val question = await { it.phase == Phase.QUESTION }
-            val initialPlayback = withTimeout(10_000) { playedOrders.receive() }
+            player.awaitSide(Side.QUESTION)
             settings.setSideButtonsEnabled(true)
-            withTimeout(10_000) {
-                while (!engine.acceptsHardwareKeys()) delay(10)
-            }
+            awaitSettings()
+            assertTrue(engine.acceptsHardwareKeys())
 
             engine.onHardwareKey(VolumeKeyGesture.UP_HOLD, question)
-            assertEquals(initialPlayback, withTimeout(10_000) { playedOrders.receive() })
+            awaitCommands()
+            player.awaitSide(Side.QUESTION)
             assertEquals(question.presentationId, engine.state.value.presentationId)
 
             engine.onHardwareKey(VolumeKeyGesture.DOWN_HOLD, question)
@@ -713,19 +742,21 @@ class SessionEngineTest {
 
         engine.startSession()
         val question = await { it.phase == Phase.QUESTION }
-        assertEquals(Side.QUESTION to order, withTimeout(10_000) { playedOrders.receive() })
+        assertEquals(Side.QUESTION to order, withTimeout(10_000) { resolvedOrders.receive() })
         engine.reveal(question.presentationId)
-        assertEquals(Side.ANSWER to order, withTimeout(10_000) { playedOrders.receive() })
+        awaitCommands()
+        assertEquals(Side.ANSWER to order, withTimeout(10_000) { resolvedOrders.receive() })
         engine.pause()
         await { it.phase == Phase.PAUSED }
 
         decks.selectDeck(2L, 3L)
         engine.detachPlayer()
-        val restarted = SessionEngine(db, settings, audio, scope)
+        val restarted = newEngine()
         restarted.attachPlayer(FakePlayer())
         restarted.startSession()
-        withTimeout(10_000) { restarted.state.first { it.phase == Phase.PAUSED } }
+        await(restarted) { it.phase == Phase.PAUSED }
         restarted.resumeSession()
-        assertEquals(Side.ANSWER to order, withTimeout(10_000) { playedOrders.receive() })
+        awaitCommands()
+        assertEquals(Side.ANSWER to order, withTimeout(10_000) { resolvedOrders.receive() })
     }
 }
