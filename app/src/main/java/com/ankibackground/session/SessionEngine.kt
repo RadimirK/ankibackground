@@ -190,10 +190,15 @@ class SessionEngine internal constructor(
     private suspend fun startNewSessionLocked() {
         val now = System.currentTimeMillis()
         val today = StudyDay.key(now)
-        val newCardLimit = settings.current().dailyNewLimit
+        val currentSettings = settings.current()
+        val newCardLimit = currentSettings.dailyNewLimit
+        var waitingForAudio = false
         val (first, row) = db.withTransaction {
-            val card = QueuePolicy.next(db.cardDao(), now, today, newCardLimit)
+            val cards = db.cardDao()
+            val signature = audio.currentSignature(currentSettings)
+            val card = QueuePolicy.next(cards, now, today, newCardLimit, signature)
             val session = if (card == null) {
+                waitingForAudio = QueuePolicy.hasEligibleCards(cards, now, today, newCardLimit)
                 SessionStateEntity(finishedAt = now, sessionStartedAt = now)
             } else {
                 SessionStateEntity(
@@ -214,7 +219,11 @@ class SessionEngine internal constructor(
                 phase = Phase.FINISHED,
                 active = false,
                 sessionStartedAt = now,
-                message = "No cards are due right now. Come back when the next review is scheduled."
+                message = if (waitingForAudio) {
+                    "Study cards are waiting for offline audio. Check audio preparation in the library."
+                } else {
+                    "No cards are due right now. Come back when the next review is scheduled."
+                }
             )
             playFinishPhrase(manual = false)
             onSessionFinished?.invoke()
@@ -281,7 +290,8 @@ class SessionEngine internal constructor(
         val card = currentCard ?: snapshot.cardId?.let { db.cardDao().byId(it) } ?: return
         val now = System.currentTimeMillis()
         val today = StudyDay.key(now)
-        val newCardLimit = settings.current().dailyNewLimit
+        val currentSettings = settings.current()
+        val newCardLimit = currentSettings.dailyNewLimit
         val row = db.sessionDao().get() ?: return
         if (row.presentationId != snapshot.presentationId || row.side != Side.ANSWER.name) return
 
@@ -310,6 +320,7 @@ class SessionEngine internal constructor(
         var nextPresentationId: String? = null
         var nextRow: SessionStateEntity? = null
         var committed = false
+        var waitingForAudio = false
 
         db.withTransaction {
             val inserted = db.reviewDao().insert(review)
@@ -335,8 +346,12 @@ class SessionEngine internal constructor(
             val reviewed = row.reviewedCount + 1
             val good = row.goodCount + if (rating == Rating.GOOD) 1 else 0
             val again = row.againCount + if (rating == Rating.AGAIN) 1 else 0
-            val next = QueuePolicy.next(cards, now, today, newCardLimit, excludeId = card.id)
+            val signature = audio.currentSignature(currentSettings)
+            val next = QueuePolicy.next(cards, now, today, newCardLimit, signature, excludeId = card.id)
             if (next == null) {
+                waitingForAudio = QueuePolicy.hasEligibleCards(
+                    cards, now, today, newCardLimit, excludeId = card.id
+                )
                 nextRow = row.copy(
                     active = false,
                     cardId = null,
@@ -391,7 +406,11 @@ class SessionEngine internal constructor(
                 paused = false,
                 presentationId = null,
                 row = nextRow,
-                message = "Session complete."
+                message = if (waitingForAudio) {
+                    "More study cards will be available when their offline audio is ready."
+                } else {
+                    "Session complete."
+                }
             )
             playFinishPhrase(manual = false)
             onSessionFinished?.invoke()

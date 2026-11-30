@@ -4,16 +4,15 @@ import android.app.Application
 import android.content.Context
 import android.media.AudioManager
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ankibackground.App
-import com.ankibackground.audio.PrepProgress
 import com.ankibackground.audio.TtsState
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ImportStateEntity
 import com.ankibackground.data.SessionStateEntity
+import com.ankibackground.data.StudyCounts
 import com.ankibackground.session.SessionService
 import com.ankibackground.session.SessionSnapshot
 import com.ankibackground.srs.QueuePolicy
@@ -23,53 +22,46 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+enum class VoiceCheckStatus { Idle, Checking, Finished }
+
 data class LibraryUi(
     val deck: DeckEntity? = null,
     val total: Int = 0,
     val due: Int = 0,
-    val newCards: Int = 0,
-    val introducedToday: Int = 0,
     val prepared: Int = 0,
-    val dailyNewLimit: Int = 20,
     val newAvailable: Int = 0,
+    val preparedDue: Int = 0,
+    val preparedNewAvailable: Int = 0,
     val audioReady: Boolean = false,
     val sessionActive: Boolean = false,
     val sessionPaused: Boolean = false,
     val importState: ImportStateEntity? = null,
-    val prep: PrepProgress = PrepProgress(),
     val tts: TtsState = TtsState.Initializing
 ) {
     val hasDeck: Boolean get() = deck != null && total > 0
     val remaining: Int get() = due + newAvailable
+    val readyToStudy: Int get() = preparedDue + preparedNewAvailable
 }
-
-private data class Counts(
-    val total: Int,
-    val due: Int,
-    val newCards: Int,
-    val introducedToday: Int,
-    val prepared: Int
-)
 
 private data class LibraryBase(
     val deck: DeckEntity?,
-    val counts: Counts,
+    val counts: StudyCounts,
+    val audioSignature: String?,
     val settings: AppSettings
 )
 
 private data class LibraryExtra(
     val session: SessionStateEntity?,
     val importState: ImportStateEntity?,
-    val prep: PrepProgress,
     val tts: TtsState
 )
 
@@ -78,51 +70,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val context: Context = application.applicationContext
 
     private val nowFlow = MutableStateFlow(System.currentTimeMillis())
-    private val todayFlow = nowFlow.map { StudyDay.key(it) }.distinctUntilChanged()
-    private val dueFlow = nowFlow.flatMapLatest { graph.cardDao().observeDueCount(it) }
-    private val introducedFlow = todayFlow.flatMapLatest { graph.cardDao().observeIntroducedOn(it) }
-    private val preparedFlow = combine(graph.tts.state, graph.settings.settings) { tts, settings ->
-        if (tts is TtsState.Ready) graph.tts.audioSignature(settings.ttsRate) else null
-    }.distinctUntilChanged().flatMapLatest { signature ->
-        if (signature == null) flowOf(0) else graph.cardDao().observePreparedCount(signature)
-    }
-    private val countsFlow = combine(
-        graph.cardDao().observeCount(),
-        dueFlow,
-        graph.cardDao().observeNewCount(),
-        introducedFlow,
-        preparedFlow
-    ) { total, due, newCards, introduced, prepared ->
-        Counts(total, due, newCards, introduced, prepared)
+    private val signatureFlow = combine(graph.tts.state, graph.settings.settings) { tts, settings ->
+        graph.tts.studyAudioSignature(tts, settings)
+    }.distinctUntilChanged()
+    private val countsFlow = combine(nowFlow, signatureFlow) { now, signature ->
+        now to signature
+    }.flatMapLatest { (now, signature) ->
+        graph.cardDao().observeStudyCounts(now, StudyDay.key(now), signature).map { it to signature }
     }
     private val baseFlow = combine(
         graph.importDao().observeDeck(),
         countsFlow,
         graph.settings.settings
-    ) { deck, counts, settings -> LibraryBase(deck, counts, settings) }
+    ) { deck, (counts, signature), settings -> LibraryBase(deck, counts, signature, settings) }
     private val extraFlow = combine(
         graph.sessionDao().observe(),
         graph.importDao().observe(),
-        graph.preparer.state,
         graph.tts.state
-    ) { session, importState, prep, tts -> LibraryExtra(session, importState, prep, tts) }
+    ) { session, importState, tts -> LibraryExtra(session, importState, tts) }
 
     val library: StateFlow<LibraryUi> = combine(baseFlow, extraFlow) { base, extra ->
         val allowedNew = QueuePolicy.remainingNew(base.settings.dailyNewLimit, base.counts.introducedToday)
+        val signature = graph.tts.studyAudioSignature(extra.tts, base.settings)
+        val currentAudioCounts = base.counts.takeIf { signature != null && signature == base.audioSignature }
+        val prepared = currentAudioCounts?.prepared ?: 0
         LibraryUi(
             deck = base.deck,
             total = base.counts.total,
             due = base.counts.due,
-            newCards = base.counts.newCards,
-            introducedToday = base.counts.introducedToday,
-            prepared = base.counts.prepared,
-            dailyNewLimit = base.settings.dailyNewLimit,
+            prepared = prepared,
             newAvailable = minOf(base.counts.newCards, allowedNew),
-            audioReady = base.counts.total > 0 && base.counts.prepared >= base.counts.total,
+            preparedDue = currentAudioCounts?.preparedDue ?: 0,
+            preparedNewAvailable = minOf(currentAudioCounts?.preparedNew ?: 0, allowedNew),
+            audioReady = base.counts.total > 0 && prepared == base.counts.total,
             sessionActive = extra.session?.active == true,
             sessionPaused = extra.session?.paused == true,
             importState = extra.importState,
-            prep = extra.prep,
             tts = extra.tts
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUi())
@@ -136,6 +119,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val importProgress = graph.importer.state
     val prepProgress = graph.preparer.state
     val ttsState: StateFlow<TtsState> = graph.tts.state
+    private val _voiceCheckStatus = MutableStateFlow(VoiceCheckStatus.Idle)
+    val voiceCheckStatus = _voiceCheckStatus.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -150,12 +135,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importDeck(uri: Uri) {
-        val name = queryDisplayName(uri)
-        graph.importer.start(uri, name)
+        graph.importer.start(uri)
     }
 
     fun prepareAudio() {
         graph.preparer.start()
+    }
+
+    fun pauseAudioPreparation() {
+        graph.preparer.pause()
     }
 
     fun startSession() {
@@ -204,18 +192,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshTts() = viewModelScope.launch {
-        graph.tts.ensureReady()
-        graph.tts.refreshVoiceSelection()
+        if (_voiceCheckStatus.value == VoiceCheckStatus.Checking) return@launch
+        _voiceCheckStatus.value = VoiceCheckStatus.Checking
+        var outcome = VoiceCheckStatus.Idle
+        try {
+            graph.tts.checkVoices()
+            outcome = VoiceCheckStatus.Finished
+        } finally {
+            _voiceCheckStatus.value = outcome
+        }
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
-        return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
-                    } else null
-                }
-        }.getOrNull()
-    }
 }

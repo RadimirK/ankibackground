@@ -7,20 +7,35 @@ import java.time.ZoneId
 
 object QueuePolicy {
     /**
-     * Due reviews first, then new cards in deck order. The daily new-card limit is shared across
-     * sessions and counts cards already introduced on the local study date.
+     * Among cards prepared for the current audio settings, due reviews come first, then new cards
+     * in deck order. The daily limit counts all cards introduced on the local study date.
      */
     suspend fun next(
         cards: CardDao,
         now: Long,
         studyDay: String,
         dailyNewLimit: Int,
+        audioSignature: String?,
         excludeId: Long? = null
     ): CardEntity? {
-        cards.nextDue(now, excludeId)?.let { return it }
+        if (audioSignature == null) return null
+        cards.nextPreparedDue(now, audioSignature, excludeId)?.let { return it }
         if (remainingNew(dailyNewLimit, cards.introducedOn(studyDay)) == 0) return null
-        return cards.nextNew(excludeId)
+        return cards.nextPreparedNew(audioSignature, excludeId)
     }
+
+    suspend fun hasEligibleCards(
+        cards: CardDao,
+        now: Long,
+        studyDay: String,
+        dailyNewLimit: Int,
+        excludeId: Long? = null
+    ): Boolean =
+        cards.hasEligibleCards(
+            now = now,
+            allowNew = remainingNew(dailyNewLimit, cards.introducedOn(studyDay)) > 0,
+            excludeId = excludeId
+        )
 
     fun remainingNew(dailyNewLimit: Int, introducedToday: Int): Int =
         (dailyNewLimit - introducedToday).coerceAtLeast(0)

@@ -6,6 +6,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import com.ankibackground.data.AppSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,14 +51,10 @@ class TtsManager(
 ) {
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
-    private var initDeferred: CompletableDeferred<Int>? = null
     private val _state = MutableStateFlow<TtsState>(TtsState.Initializing)
     val state: StateFlow<TtsState> = _state.asStateFlow()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<Unit>>>()
-    private val initMutex = Mutex()
-    private val synthMutex = Mutex()
-    @Volatile
-    private var initialized = false
+    private val engineMutex = Mutex()
 
     private val listener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) = Unit
@@ -76,95 +73,111 @@ class TtsManager(
 
         override fun onError(utteranceId: String?, errorCode: Int) {
             if (utteranceId != null) {
+                val message = if (errorCode == TextToSpeech.ERROR_NOT_INSTALLED_YET) {
+                    "The selected voice still needs to download data. Install it in Android " +
+                        "Settings → Text-to-speech output, then check voices again."
+                } else {
+                    "TTS synthesis failed (code $errorCode)"
+                }
                 pending.remove(utteranceId)?.complete(
-                    Result.failure(IllegalStateException("TTS synthesis failed (code $errorCode)"))
+                    Result.failure(IllegalStateException(message))
                 )
             }
         }
     }
 
-    suspend fun ensureReady(): Result<TtsState.Ready> = initMutex.withLock {
-        if (!initialized) initializeLocked()
-        val s = _state.value
-        when (s) {
-            is TtsState.Ready -> Result.success(s)
-            is TtsState.MissingLanguage -> Result.failure(IllegalStateException(s.message))
-            is TtsState.Error -> Result.failure(IllegalStateException(s.message))
+    suspend fun ensureReady(): Result<TtsState.Ready> = engineMutex.withLock { ensureReadyLocked() }
+
+    suspend fun checkVoices() = engineMutex.withLock { reconnectLocked() }
+
+    private suspend fun ensureReadyLocked(): Result<TtsState.Ready> {
+        if (_state.value == TtsState.Initializing) reconnectLocked()
+        return when (val current = _state.value) {
+            is TtsState.Ready -> Result.success(current)
+            is TtsState.MissingLanguage -> Result.failure(IllegalStateException(current.message))
+            is TtsState.Error -> Result.failure(IllegalStateException(current.message))
             TtsState.Initializing -> Result.failure(IllegalStateException("Text-to-speech is starting"))
         }
     }
 
-    private suspend fun initializeLocked() {
-        if (initialized) return
+    /** A new connection picks up Android's current engine and its newly installed voice data. */
+    private suspend fun reconnectLocked() = withContext(Dispatchers.Main.immediate) {
+        tts?.shutdown()
+        tts = null
         val deferred = CompletableDeferred<Int>()
-        initDeferred = deferred
-        withContext(Dispatchers.Main) {
-            try {
-                tts = TextToSpeech(appContext) { status ->
-                    if (!deferred.isCompleted) deferred.complete(status)
-                }.also { engine ->
-                    engine.setOnUtteranceProgressListener(listener)
-                }
-            } catch (t: Throwable) {
-                if (!deferred.isCompleted) deferred.complete(TextToSpeech.ERROR)
+        val engine = try {
+            TextToSpeech(appContext) { status -> deferred.complete(status) }
+        } catch (_: RuntimeException) {
+            _state.value = TtsState.Error(ENGINE_START_ERROR)
+            return@withContext
+        }
+
+        try {
+            val status = withTimeoutOrNull(INIT_TIMEOUT_MS) { deferred.await() }
+            val checked = when (status) {
+                TextToSpeech.SUCCESS -> readVoiceState(engine)
+                null -> TtsState.Error("The text-to-speech engine did not respond. Check voices again.")
+                else -> TtsState.Error(ENGINE_START_ERROR)
             }
+            if (checked is TtsState.Ready) {
+                engine.setOnUtteranceProgressListener(listener)
+                tts = engine
+            }
+            _state.value = checked
+        } catch (cancelled: CancellationException) {
+            _state.value = TtsState.Initializing
+            throw cancelled
+        } finally {
+            if (tts !== engine) engine.shutdown()
         }
-        val status = withTimeoutOrNull(INIT_TIMEOUT_MS) { deferred.await() }
-            ?: TextToSpeech.ERROR
-        initialized = true
-        if (status != TextToSpeech.SUCCESS) {
-            _state.value = TtsState.Error(
-                "Text-to-speech engine could not start. Install or enable a TTS engine in Android settings."
-            )
-            return
-        }
-        refreshState()
     }
 
-    private suspend fun refreshState() {
-        val engine = tts ?: run {
-            _state.value = TtsState.Error("Text-to-speech engine is unavailable")
-            return
-        }
-        val voices = withContext(Dispatchers.Main) {
-            runCatching { engine.voices.orEmpty().toList() }.getOrDefault(emptyList())
-        }
-        val english = voices.filter { it.locale.language.equals("en", ignoreCase = true) }
-        val localEnglish = english.filter { !it.isNetworkConnectionRequired }
-        if (localEnglish.isEmpty()) {
-            _state.value = TtsState.MissingLanguage(
+    private suspend fun readVoiceState(engine: TextToSpeech): TtsState {
+        val voices = runCatching { engine.voices }.getOrNull()
+            ?: return TtsState.Error(
+                "Could not read voices from the text-to-speech engine. Check voices again."
+            )
+        // Keep the engine's order for equal-quality voices so upgrades can reuse prepared audio.
+        val installed = voices.filter { it.isInstalledOffline() }.sortedByDescending { it.quality }
+        val english = installed.filter { it.locale.language == "en" }.map { it.toInfo() }
+        if (english.isEmpty()) {
+            return TtsState.MissingLanguage(
                 "English",
                 "No offline English voice is installed. Open Android Settings → Text-to-speech output, " +
-                    "choose an engine, and install/download English voice data."
+                    "install English voice data, then check voices again."
             )
-            return
         }
-        val preferredName = settingsProvider().ttsVoice
-        val selected = localEnglish.firstOrNull { it.name == preferredName }
-            ?: localEnglish.maxByOrNull { it.quality }
-            ?: localEnglish.first()
-        val german = voices
-            .filter { it.locale.language.equals("de", ignoreCase = true) && !it.isNetworkConnectionRequired }
-            .maxByOrNull { it.quality }
-        _state.value = TtsState.Ready(
-            englishVoice = selected.toInfo(),
-            germanVoice = german?.toInfo(),
-            englishVoices = localEnglish.sortedWith(
-                compareByDescending<Voice> { it.quality }.thenBy { it.name }
-            ).map { it.toInfo() }
+
+        return TtsState.Ready(
+            englishVoice = selectedEnglishVoice(english, settingsProvider().ttsVoice),
+            germanVoice = installed.firstOrNull { it.locale.language == "de" }?.toInfo(),
+            englishVoices = english
         )
     }
 
+    private fun selectedEnglishVoice(voices: List<VoiceInfo>, preferredName: String): VoiceInfo =
+        voices.firstOrNull { it.name == preferredName } ?: voices.first()
+
     fun englishVoices(): List<VoiceInfo> = (state.value as? TtsState.Ready)?.englishVoices.orEmpty()
 
-    suspend fun refreshVoiceSelection() {
-        if (initialized) refreshState()
+    suspend fun refreshVoiceSelection() = engineMutex.withLock {
+        val ready = _state.value as? TtsState.Ready ?: return@withLock
+        val english = selectedEnglishVoice(ready.englishVoices, settingsProvider().ttsVoice)
+        _state.value = ready.copy(englishVoice = english)
     }
 
-    fun audioSignature(rate: Float): String {
-        val ready = state.value as? TtsState.Ready
-        return "v1|en=${ready?.englishVoice?.name ?: "none"}|de=${ready?.germanVoice?.name ?: "none"}|rate=$rate"
+    internal fun studyAudioSignature(state: TtsState, settings: AppSettings): String? {
+        val ready = state as? TtsState.Ready ?: return null
+        val expected = selectedEnglishVoice(ready.englishVoices, settings.ttsVoice)
+        // The preference changes before the engine finishes selecting the new voice.
+        if (expected.name != ready.englishVoice.name) return null
+        return audioSignature(ready, settings.ttsRate)
     }
+
+    fun audioSignature(rate: Float): String = audioSignature(state.value as? TtsState.Ready, rate)
+
+    fun audioSignature(ready: TtsState.Ready?, rate: Float): String =
+        "v1|en=${ready?.englishVoice?.name ?: "none"}|de=${ready?.germanVoice?.name ?: "none"}|rate=$rate"
 
     suspend fun synthesize(
         text: String,
@@ -174,59 +187,71 @@ class TtsManager(
         output: File
     ): Result<Unit> {
         if (text.isBlank()) return Result.success(Unit)
-        val ready = ensureReady().getOrElse { return Result.failure(it) }
-        val voice = if (language.language == "en") {
-            ready.englishVoice
-        } else {
-            ready.germanVoice ?: return Result.failure(
+        return engineMutex.withLock {
+            val ready = ensureReadyLocked().getOrElse { return@withLock Result.failure(it) }
+            val defaultVoice = when (language.language) {
+                "en" -> ready.englishVoice
+                "de" -> ready.germanVoice
+                else -> null
+            }
+            val selectedName = voiceName ?: defaultVoice?.name ?: return@withLock Result.failure(
                 IllegalStateException(
-                    "No offline German voice is installed. Install German voice data in Android " +
-                        "Settings → Text-to-speech output."
+                    "No offline voice for ${language.displayLanguage} is installed. Install voice data " +
+                        "in Android Settings → Text-to-speech output."
                 )
             )
-        }
-        if (output.isFile && output.length() > 0L) return Result.success(Unit)
-        output.parentFile?.mkdirs()
-        output.delete()
-        return synthMutex.withLock {
-            withContext(Dispatchers.Main) {
+            if (output.isFile && output.length() > 0L) return@withLock Result.success(Unit)
+            output.parentFile?.mkdirs()
+
+            withContext(Dispatchers.Main.immediate) {
                 val engine = tts ?: return@withContext Result.failure(
                     IllegalStateException("Text-to-speech engine is unavailable")
                 )
-                val chosen = engine.voices.orEmpty().firstOrNull { it.name == voice.name }
-                    ?: return@withContext Result.failure(
-                        IllegalStateException("Voice ${voice.name} is no longer available")
+                val chosen = engine.voices.orEmpty().firstOrNull {
+                    it.name == selectedName && it.locale.language == language.language &&
+                        it.isInstalledOffline()
+                } ?: return@withContext Result.failure(
+                    IllegalStateException("Offline voice $selectedName is no longer available. Check voices again.")
+                )
+                if (engine.setVoice(chosen) != TextToSpeech.SUCCESS) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Could not load offline voice $selectedName. Check voices again.")
                     )
+                }
+                engine.setSpeechRate(rate)
+
+                val partial = File(output.parentFile, "${output.name}.part")
+                partial.delete()
                 val id = "utt-" + UUID.randomUUID()
                 val deferred = CompletableDeferred<Result<Unit>>()
                 pending[id] = deferred
-                val langResult = engine.setLanguage(language)
-                if (langResult == TextToSpeech.LANG_MISSING_DATA ||
-                    langResult == TextToSpeech.LANG_NOT_SUPPORTED
-                ) {
-                    pending.remove(id)
-                    return@withContext Result.failure(
-                        IllegalStateException("Language data for ${language.displayName} is missing")
-                    )
-                }
-                engine.voice = chosen
-                engine.setSpeechRate(rate)
-                val result = engine.synthesizeToFile(text, Bundle(), output, id)
-                if (result != TextToSpeech.SUCCESS) {
-                    pending.remove(id)
-                    return@withContext Result.failure(
-                        IllegalStateException("Text-to-speech rejected the synthesis request")
-                    )
-                }
-                val outcome = withTimeoutOrNull(SYNTH_TIMEOUT_MS) { deferred.await() }
-                if (outcome == null) {
-                    pending.remove(id)
-                    engine.stop()
-                    Result.failure(
-                        IllegalStateException("Text-to-speech did not finish in time")
-                    )
-                } else {
+                try {
+                    val result = engine.synthesizeToFile(text, Bundle(), partial, id)
+                    if (result != TextToSpeech.SUCCESS) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Text-to-speech rejected the synthesis request")
+                        )
+                    }
+                    val outcome = withTimeoutOrNull(SYNTH_TIMEOUT_MS) { deferred.await() }
+                    if (outcome == null) {
+                        engine.stop()
+                        return@withContext Result.failure(
+                            IllegalStateException("Text-to-speech did not finish in time")
+                        )
+                    }
+                    if (outcome.isFailure) return@withContext outcome
+                    if (partial.length() == 0L || !partial.renameTo(output)) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Could not save synthesized audio")
+                        )
+                    }
                     outcome
+                } catch (cancelled: CancellationException) {
+                    engine.stop()
+                    throw cancelled
+                } finally {
+                    pending.remove(id)
+                    partial.delete()
                 }
             }
         }
@@ -246,16 +271,24 @@ class TtsManager(
         rate: Float
     ): File = store.ttsFile(cacheKey(text, language, voiceName, rate))
 
-    fun shutdown() {
-        tts?.shutdown()
-        tts = null
-        initialized = false
+    suspend fun shutdown() = engineMutex.withLock {
+        withContext(Dispatchers.Main.immediate) {
+            tts?.shutdown()
+            tts = null
+            _state.value = TtsState.Initializing
+        }
     }
 
     companion object {
         private const val INIT_TIMEOUT_MS = 15_000L
         private const val SYNTH_TIMEOUT_MS = 60_000L
+        private const val ENGINE_START_ERROR =
+            "Text-to-speech engine could not start. Install or enable an engine in Android settings, " +
+                "then check voices again."
     }
+
+    private fun Voice.isInstalledOffline(): Boolean =
+        !isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in features.orEmpty()
 
     private fun Voice.toInfo() = VoiceInfo(
         name = name,

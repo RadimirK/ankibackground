@@ -17,11 +17,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Accessibility
-import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.VolumeUp
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -29,7 +28,6 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -63,7 +61,9 @@ import kotlin.math.roundToInt
 fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val tts by viewModel.ttsState.collectAsStateWithLifecycle()
+    val voiceCheckStatus by viewModel.voiceCheckStatus.collectAsStateWithLifecycle()
     val prep by viewModel.prepProgress.collectAsStateWithLifecycle()
+    val library by viewModel.library.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var serviceEnabled by remember { mutableStateOf(isVolumeKeyServiceEnabled(context)) }
@@ -147,12 +147,13 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     }
 
                     Text("English TTS voice", fontWeight = FontWeight.Medium)
+                    val checkingVoices = voiceCheckStatus == VoiceCheckStatus.Checking
                     when (val state = tts) {
                         is TtsState.Ready -> {
                             var expanded by remember { mutableStateOf(false) }
                             ExposedDropdownMenuBox(
                                 expanded = expanded,
-                                onExpandedChange = { expanded = it }
+                                onExpandedChange = { expanded = it && !checkingVoices }
                             ) {
                                 OutlinedTextField(
                                     value = state.englishVoice.label,
@@ -186,13 +187,21 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (voiceCheckStatus == VoiceCheckStatus.Finished) {
+                                val count = state.englishVoices.size
+                                Text(
+                                    if (count == 1) "Found 1 offline English voice."
+                                    else "Found $count offline English voices.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
                         }
-                        is TtsState.MissingLanguage -> Text(
+                        is TtsState.MissingLanguage -> if (!checkingVoices) Text(
                             state.message,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
-                        is TtsState.Error -> Text(
+                        is TtsState.Error -> if (!checkingVoices) Text(
                             state.message,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
@@ -202,7 +211,16 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
-                    OutlinedButton(onClick = viewModel::refreshTts) { Text("Check voices") }
+                    OutlinedButton(
+                        onClick = viewModel::refreshTts,
+                        enabled = !checkingVoices && tts != TtsState.Initializing
+                    ) {
+                        if (checkingVoices) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(8.dp))
+                        }
+                        Text(if (checkingVoices) "Checking voices…" else "Check voices")
+                    }
 
                     Text("Speech rate: ${"%.2f".format(rate)}×", fontWeight = FontWeight.Medium)
                     Slider(
@@ -230,19 +248,12 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         },
                         valueRange = 0f..100f
                     )
-                    if (prep.running) {
-                        LinearProgressIndicator(
-                            progress = {
-                                if (prep.total > 0) prep.done.toFloat() / prep.total else 0f
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Button(onClick = viewModel::prepareAudio, enabled = !prep.running) {
-                        Icon(Icons.Outlined.GraphicEq, contentDescription = null)
-                        Spacer(Modifier.size(8.dp))
-                        Text("Prepare offline audio")
-                    }
+                    AudioPreparationControls(
+                        prep = prep,
+                        library = library,
+                        onPrepare = viewModel::prepareAudio,
+                        onPause = viewModel::pauseAudioPreparation
+                    )
                 }
             }
             item {

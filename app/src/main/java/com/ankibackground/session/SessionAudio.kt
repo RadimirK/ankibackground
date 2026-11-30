@@ -4,6 +4,7 @@ import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.audio.AudioPreparer
 import com.ankibackground.audio.TtsManager
 import com.ankibackground.audio.TtsState
+import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.JsonCodec
 import com.ankibackground.data.Side
@@ -11,6 +12,8 @@ import java.io.File
 import java.util.Locale
 
 internal interface SessionAudio {
+    fun currentSignature(settings: AppSettings): String?
+
     fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean): List<File>
 
     fun finishFile(manual: Boolean, ttsRate: Float): File?
@@ -20,6 +23,9 @@ internal class StoredSessionAudio(
     private val store: AudioAssetStore,
     private val tts: TtsManager
 ) : SessionAudio {
+    override fun currentSignature(settings: AppSettings): String? =
+        tts.studyAudioSignature(tts.state.value, settings)
+
     override fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean): List<File> =
         when (side) {
             Side.QUESTION -> listOfNotNull(

@@ -4,6 +4,8 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.provider.OpenableColumns
+import android.text.format.Formatter
 import androidx.room.withTransaction
 import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.audio.hasSameAudioInputs
@@ -23,15 +25,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.util.zip.ZipFile
 
 data class ImportProgress(
     val running: Boolean = false,
-    val total: Int = 0,
-    val processed: Int = 0,
-    val mediaExtracted: Int = 0,
+    val fraction: Float? = null,
     val message: String? = null,
-    val finished: Boolean = false,
     val error: String? = null
 )
 
@@ -52,26 +52,23 @@ class ApkgImporter(
     val state: StateFlow<ImportProgress> = _state.asStateFlow()
     private var job: Job? = null
 
-    fun start(uri: Uri, displayName: String?) {
+    fun start(uri: Uri) {
         if (job?.isActive == true) return
-        job = scope.launch { runImport(uri, displayName) }
+        _state.value = ImportProgress(running = true, message = "Opening deck file…")
+        job = scope.launch { runImport(uri) }
     }
 
-    private suspend fun runImport(uri: Uri, displayName: String?) {
+    private suspend fun runImport(uri: Uri) {
         try {
-            val result = import(uri, displayName)
+            val result = import(uri, null)
             _state.value = ImportProgress(
                 running = false,
-                total = result.cards,
-                processed = result.cards,
-                message = "Imported ${result.cards} cards (${result.inserted} new, ${result.updated} updated).",
-                finished = true
+                message = "Imported ${result.cards} cards (${result.inserted} new, ${result.updated} updated)."
             )
         } catch (t: Throwable) {
             _state.value = ImportProgress(
                 running = false,
                 message = "Import failed: ${t.message ?: t::class.java.simpleName}",
-                finished = true,
                 error = t.message ?: t::class.java.simpleName
             )
         }
@@ -79,7 +76,8 @@ class ApkgImporter(
 
     suspend fun import(uri: Uri, displayName: String?): ImportResult = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
-        val archiveName = displayName ?: "deck.apkg"
+        val (providerName, archiveSize) = archiveMetadata(uri)
+        val archiveName = displayName ?: providerName ?: "deck.apkg"
         db.importDao().put(
             ImportStateEntity(
                 status = "RUNNING",
@@ -94,13 +92,14 @@ class ApkgImporter(
         var tempDb: File? = null
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tempArchive).use { output -> input.copyTo(output) }
+                copyArchive(input, tempArchive, archiveSize)
             } ?: error("Could not open the selected file")
 
             val result = ZipFile(tempArchive).use { zip ->
                 val collectionEntry = zip.getEntry("collection.anki21")
                     ?: zip.getEntry("collection.anki2")
                     ?: error("The archive does not contain collection.anki21 or collection.anki2")
+                _state.value = ImportProgress(running = true, message = "Reading card database…")
                 tempDb = File.createTempFile("collection-", ".sqlite", context.cacheDir)
                 zip.getInputStream(collectionEntry).use { input ->
                     FileOutputStream(tempDb).use { output -> input.copyTo(output) }
@@ -113,14 +112,12 @@ class ApkgImporter(
                 val deckInfo = readDeckInfo(tempDb, rows.firstOrNull()?.deckId ?: 0L)
 
                 val prepared = mutableListOf<PreparedCard>()
-                var mediaCount = 0
                 val extractedMedia = mutableMapOf<String, String?>()
                 fun extractMedia(name: String?): String? {
                     if (name == null) return null
                     val entry = mediaMap[name] ?: return null
                     if (name !in extractedMedia) {
                         extractedMedia[name] = store.storeFromZip(zip, entry, name)
-                            ?.also { mediaCount++ }
                     }
                     return extractedMedia[name]
                 }
@@ -134,21 +131,16 @@ class ApkgImporter(
                         exampleAudioPath = extractMedia(fields.exampleAudio)
                     )
                     if (index % 25 == 0 || index == total - 1) {
-                        _state.value = ImportProgress(
-                            running = true,
-                            total = total,
-                            processed = index + 1,
-                            mediaExtracted = mediaCount,
-                            message = "Extracting cards and audio… ${index + 1}/$total"
-                        )
+                        reportCards("Extracting cards and audio", index + 1, total)
                     }
                 }
 
                 var inserted = 0
                 var updated = 0
                 val now = System.currentTimeMillis()
+                reportCards("Saving cards", 0, total)
                 db.withTransaction {
-                    for (p in prepared) {
+                    for ((index, p) in prepared.withIndex()) {
                         val definitionsJson = JsonCodec.encodeList(p.fields.definitions)
                         val formsJson = JsonCodec.encodeList(p.fields.forms)
                         val sourceKey = "${p.row.guid}:${p.row.ord}"
@@ -202,7 +194,9 @@ class ApkgImporter(
                             db.cardDao().update(entity)
                             updated++
                         }
+                        if ((index + 1) % 25 == 0) reportCards("Saving cards", index + 1, total)
                     }
+                    _state.value = ImportProgress(running = true, message = "Finishing import…")
                     val count = db.cardDao().count()
                     db.importDao().putDeck(
                         DeckEntity(
@@ -247,6 +241,50 @@ class ApkgImporter(
             tempArchive.delete()
             tempDb?.delete()
         }
+    }
+
+    private fun archiveMetadata(uri: Uri): Pair<String?, Long?> {
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        return runCatching {
+            context.contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val name = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val size = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val bytes = if (size >= 0 && !cursor.isNull(size)) cursor.getLong(size) else null
+                (if (name >= 0) cursor.getString(name) else null) to bytes?.takeIf { it > 0L }
+            }
+        }.getOrNull() ?: (null to null)
+    }
+
+    private fun copyArchive(input: InputStream, target: File, size: Long?) {
+        val buffer = ByteArray(64 * 1024)
+        var copied = 0L
+        var nextUpdate = 0L
+        val totalLabel = size?.let { " of ${Formatter.formatShortFileSize(context, it)}" }.orEmpty()
+        FileOutputStream(target).use { output ->
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                output.write(buffer, 0, count)
+                copied += count
+                if (copied >= nextUpdate || copied == size) {
+                    _state.value = ImportProgress(
+                        running = true,
+                        fraction = size?.let { (copied.toFloat() / it).coerceIn(0f, 1f) },
+                        message = "Copying archive · ${Formatter.formatShortFileSize(context, copied)}$totalLabel"
+                    )
+                    nextUpdate = copied + 1024 * 1024
+                }
+            }
+        }
+    }
+
+    private fun reportCards(stage: String, processed: Int, total: Int) {
+        _state.value = ImportProgress(
+            running = true,
+            fraction = processed.toFloat() / total,
+            message = "$stage · $processed / $total"
+        )
     }
 
     private fun readMediaMap(zip: ZipFile): Map<String, String> {

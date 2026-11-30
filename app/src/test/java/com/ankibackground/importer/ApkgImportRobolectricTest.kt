@@ -6,7 +6,12 @@ import android.net.Uri
 import androidx.room.Room
 import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.data.AppDatabase
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
@@ -33,6 +38,34 @@ import java.util.zip.ZipOutputStream
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ApkgImportRobolectricTest {
+    @Test
+    fun firstImportReportsCopyExtractionAndSaveBeforeCompletion() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val archive = createArchive(context, listOf(FixtureCard("new", null, null)), emptyMap())
+        val importer = ApkgImporter(context, db, AudioAssetStore(context), this)
+        val seen = mutableListOf<ImportProgress>()
+        val observer = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            importer.state.collect { seen.add(it) }
+        }
+        try {
+            importer.start(Uri.fromFile(archive))
+            assertTrue(importer.state.value.running)
+            val result = withTimeout(10_000) {
+                importer.state.first { !it.running && it.message != null }
+            }
+            assertNull(result.error)
+            assertTrue(seen.any { it.message?.startsWith("Copying archive") == true })
+            assertTrue(seen.any { it.message?.startsWith("Extracting") == true && it.fraction == 1f })
+            assertTrue(seen.any { it.message?.startsWith("Saving cards") == true })
+            assertEquals(1, db.cardDao().count())
+        } finally {
+            observer.cancel()
+            db.close()
+            archive.delete()
+        }
+    }
+
     @Test
     fun reimportRefreshesChangedAudioAndKeepsOtherRecordingReferences() = runBlocking {
         val context = RuntimeEnvironment.getApplication()

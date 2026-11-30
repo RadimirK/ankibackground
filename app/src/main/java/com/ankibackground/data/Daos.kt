@@ -7,6 +7,16 @@ import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+data class StudyCounts(
+    val total: Int,
+    val due: Int,
+    val newCards: Int,
+    val introducedToday: Int,
+    val prepared: Int,
+    val preparedDue: Int,
+    val preparedNew: Int
+)
+
 @Dao
 interface CardDao {
     @Query("SELECT * FROM cards ORDER BY sortIndex, id")
@@ -19,16 +29,23 @@ interface CardDao {
     suspend fun bySourceKey(sourceKey: String): CardEntity?
 
     @Query(
-        "SELECT * FROM cards WHERE fsrsState != 0 AND due <= :now " +
+        "SELECT * FROM cards WHERE audioSignature = :signature AND fsrsState != 0 AND due <= :now " +
             "AND (:excludeId IS NULL OR id != :excludeId) ORDER BY due, sortIndex, id LIMIT 1"
     )
-    suspend fun nextDue(now: Long, excludeId: Long?): CardEntity?
+    suspend fun nextPreparedDue(now: Long, signature: String, excludeId: Long?): CardEntity?
 
     @Query(
-        "SELECT * FROM cards WHERE fsrsState = 0 AND (:excludeId IS NULL OR id != :excludeId) " +
+        "SELECT * FROM cards WHERE audioSignature = :signature AND fsrsState = 0 " +
+            "AND (:excludeId IS NULL OR id != :excludeId) " +
             "ORDER BY sortIndex, id LIMIT 1"
     )
-    suspend fun nextNew(excludeId: Long?): CardEntity?
+    suspend fun nextPreparedNew(signature: String, excludeId: Long?): CardEntity?
+
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE (:excludeId IS NULL OR id != :excludeId) " +
+            "AND ((fsrsState != 0 AND due <= :now) OR (:allowNew AND fsrsState = 0)))"
+    )
+    suspend fun hasEligibleCards(now: Long, allowNew: Boolean, excludeId: Long?): Boolean
 
     @Query("SELECT COUNT(*) FROM cards WHERE introducedOn = :day")
     suspend fun introducedOn(day: String): Int
@@ -36,29 +53,24 @@ interface CardDao {
     @Query("SELECT COUNT(*) FROM cards")
     suspend fun count(): Int
 
-    @Query("SELECT COUNT(*) FROM cards")
-    fun observeCount(): Flow<Int>
-
-    @Query("SELECT COUNT(*) FROM cards WHERE introducedOn = :day")
-    fun observeIntroducedOn(day: String): Flow<Int>
-
-    @Query("SELECT COUNT(*) FROM cards WHERE fsrsState != 0 AND due <= :now")
-    suspend fun dueCount(now: Long): Int
-
     @Query("SELECT COUNT(*) FROM cards WHERE fsrsState = 0")
     suspend fun newCount(): Int
 
-    @Query("SELECT COUNT(*) FROM cards WHERE audioSignature = :signature")
-    suspend fun preparedCount(signature: String): Int
-
-    @Query("SELECT COUNT(*) FROM cards WHERE audioSignature = :signature")
-    fun observePreparedCount(signature: String): Flow<Int>
-
-    @Query("SELECT COUNT(*) FROM cards WHERE fsrsState != 0 AND due <= :now")
-    fun observeDueCount(now: Long): Flow<Int>
-
-    @Query("SELECT COUNT(*) FROM cards WHERE fsrsState = 0")
-    fun observeNewCount(): Flow<Int>
+    @Query(
+        """
+        SELECT COUNT(*) AS total,
+            COUNT(CASE WHEN fsrsState != 0 AND due <= :now THEN 1 END) AS due,
+            COUNT(CASE WHEN fsrsState = 0 THEN 1 END) AS newCards,
+            COUNT(CASE WHEN introducedOn = :day THEN 1 END) AS introducedToday,
+            COUNT(CASE WHEN audioSignature = :signature THEN 1 END) AS prepared,
+            COUNT(CASE WHEN audioSignature = :signature AND fsrsState != 0 AND due <= :now THEN 1 END)
+                AS preparedDue,
+            COUNT(CASE WHEN audioSignature = :signature AND fsrsState = 0 THEN 1 END)
+                AS preparedNew
+        FROM cards
+        """
+    )
+    fun observeStudyCounts(now: Long, day: String, signature: String?): Flow<StudyCounts>
 
     @Query("SELECT * FROM cards WHERE id = :id")
     fun observeById(id: Long): Flow<CardEntity?>

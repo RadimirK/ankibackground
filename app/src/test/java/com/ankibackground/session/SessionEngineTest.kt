@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import com.ankibackground.audio.AudioPlayer
 import com.ankibackground.data.AppDatabase
+import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.SettingsRepository
 import com.ankibackground.data.Side
@@ -36,7 +37,12 @@ class SessionEngineTest {
     private lateinit var engine: SessionEngine
     private lateinit var player: FakePlayer
 
+    @Volatile
+    private var audioSignature: String? = "current-audio"
+
     private val audio = object : SessionAudio {
+        override fun currentSignature(settings: AppSettings): String? = audioSignature
+
         override fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean) =
             listOf(File("test.mp3"))
 
@@ -79,7 +85,8 @@ class SessionEngineTest {
                     formsJson = "[]",
                     definitionsJson = "[\"meaning $index\"]",
                     example = "",
-                    translation = "translation $index"
+                    translation = "translation $index",
+                    audioSignature = audioSignature
                 )
             )
         }
@@ -175,6 +182,48 @@ class SessionEngineTest {
     }
 
     @Test
+    fun startAndAdvanceUseCardsPreparedForTheCurrentAudioSettings() = runBlocking {
+        val cards = db.cardDao()
+        val first = requireNotNull(cards.bySourceKey("guid-1:0"))
+        val second = requireNotNull(cards.bySourceKey("guid-2:0"))
+        val third = requireNotNull(cards.bySourceKey("guid-3:0"))
+        cards.update(first.copy(audioSignature = null))
+        cards.update(third.copy(audioSignature = "old"))
+
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        assertEquals(second.id, question.cardId)
+        engine.reveal(question.presentationId)
+        val answer = await { it.phase == Phase.ANSWER }
+
+        audioSignature = "changed"
+        cards.update(third.copy(audioSignature = "changed"))
+        engine.grade(answer.presentationId, Rating.GOOD)
+        val next = await { it.phase == Phase.QUESTION }
+        assertEquals(third.id, next.cardId)
+        engine.reveal(next.presentationId)
+        await { it.phase == Phase.ANSWER }
+        engine.grade(next.presentationId, Rating.GOOD)
+
+        val finished = await { it.phase == Phase.FINISHED }
+        assertEquals(2, finished.reviewed)
+        assertTrue(finished.message.orEmpty().contains("when their offline audio is ready"))
+        assertEquals(null, cards.byId(first.id)?.introducedOn)
+    }
+
+    @Test
+    fun noReadyCardsLeavesTheQueueUnchanged() = runBlocking {
+        audioSignature = "different"
+        engine.startSession()
+
+        val finished = await { it.phase == Phase.FINISHED }
+        assertTrue(finished.message.orEmpty().contains("waiting for offline audio"))
+        assertEquals(3, db.cardDao().newCount())
+        assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+        assertEquals(null, db.sessionDao().get()?.cardId)
+    }
+
+    @Test
     fun pausedAnswerSideIsRestoredAndRequiresExplicitResume() = runBlocking {
         engine.startSession()
         val question = await { it.phase == Phase.QUESTION && it.presentationId != null }
@@ -188,6 +237,7 @@ class SessionEngineTest {
         assertTrue(db.sessionDao().get()!!.paused)
 
         // Simulate process death: a new engine sees only the persisted row.
+        audioSignature = "changed"
         engine.detachPlayer()
         val restartedPlayer = FakePlayer()
         val restarted = SessionEngine(db, settings, audio, scope)

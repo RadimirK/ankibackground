@@ -5,25 +5,31 @@ import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.JsonCodec
 import com.ankibackground.data.SettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+enum class PrepStatus {
+    IDLE, RUNNING, PAUSING, PAUSED, FINISHED;
+
+    val working: Boolean get() = this == RUNNING || this == PAUSING
+}
+
 data class PrepProgress(
-    val running: Boolean = false,
+    val status: PrepStatus = PrepStatus.IDLE,
     val total: Int = 0,
     val done: Int = 0,
     val failed: Int = 0,
     val message: String? = null,
-    val errors: List<String> = emptyList(),
-    val signature: String? = null,
-    val finished: Boolean = false
+    val errors: List<String> = emptyList()
 )
 
 class AudioPreparer(
@@ -35,125 +41,101 @@ class AudioPreparer(
 ) {
     private val _state = MutableStateFlow(PrepProgress())
     val state: StateFlow<PrepProgress> = _state.asStateFlow()
-    private var job: Job? = null
 
     fun start() {
-        if (job?.isActive == true) return
-        job = scope.launch { prepareInternal() }
+        val previous = _state.getAndUpdate { progress ->
+            if (progress.status.working) progress else progress.copy(
+                status = PrepStatus.RUNNING,
+                failed = 0,
+                message = null,
+                errors = emptyList()
+            )
+        }
+        if (previous.status.working) return
+
+        scope.launch {
+            try {
+                _state.value = withContext(Dispatchers.IO) { prepareInternal() }
+            } catch (_: PauseRequested) {
+                _state.update { it.copy(status = PrepStatus.PAUSED) }
+            } catch (error: CancellationException) {
+                _state.update { it.copy(status = PrepStatus.PAUSED) }
+                throw error
+            } catch (error: Exception) {
+                val message = error.message ?: "Offline audio preparation failed."
+                _state.update { it.copy(status = PrepStatus.FINISHED, errors = listOf(message)) }
+            }
+        }
     }
 
-    private suspend fun prepareInternal() = withContext(Dispatchers.IO) {
-        val currentSettings = settings.current()
-        val ready = tts.ensureReady().getOrElse { error ->
-            _state.value = PrepProgress(
-                running = false,
-                message = error.message,
-                finished = true
-            )
-            return@withContext
+    fun pause() {
+        _state.update { progress ->
+            if (progress.status == PrepStatus.RUNNING) {
+                progress.copy(status = PrepStatus.PAUSING)
+            } else progress
         }
-        val signature = tts.audioSignature(currentSettings.ttsRate)
+    }
+
+    private suspend fun prepareInternal(): PrepProgress {
+        checkForPause()
+        val rate = settings.current().ttsRate
+        val ready = tts.ensureReady().getOrThrow()
+        val signature = tts.audioSignature(ready, rate)
         val cards = db.cardDao().all()
-        _state.value = PrepProgress(
-            running = true,
-            total = cards.size,
-            signature = signature,
-            message = "Preparing offline audio…"
-        )
+        val remaining = cards.filterNot { isPrepared(it, signature) }
+        _state.update { it.copy(total = cards.size, done = cards.size - remaining.size) }
 
         val errors = mutableListOf<String>()
-        var done = 0
-        var failed = 0
 
         // Pre-generate both end-of-session phrases so they work offline at the end of a session.
         for (phrase in listOf(FINISH_PHRASE, ENDED_PHRASE)) {
-            runCatching {
-                val file = tts.cachedFile(
-                    store,
-                    phrase,
-                    Locale.US,
-                    ready.englishVoice.name,
-                    currentSettings.ttsRate
-                )
-                tts.synthesize(
-                    phrase,
-                    Locale.US,
-                    ready.englishVoice.name,
-                    currentSettings.ttsRate,
-                    file
-                ).getOrThrow()
-            }.onFailure {
-                errors += "End-of-session phrase: ${it.message}"
+            try {
+                synthesize(phrase, Locale.US, ready.englishVoice.name, rate)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                errors += "End-of-session phrase: ${error.message}"
+                _state.update { it.copy(errors = errors.toList()) }
             }
         }
 
-        for ((index, card) in cards.withIndex()) {
-            if (isPrepared(card, signature)) {
-                done++
-            } else {
-                val result = prepareCard(card, ready, currentSettings, signature)
-                if (result.isSuccess) {
-                    done++
-                } else {
-                    failed++
-                    errors += "${card.word}: ${result.exceptionOrNull()?.message}"
-                }
+        for (card in remaining.inPreparationOrder(System.currentTimeMillis())) {
+            try {
+                prepareCard(card, ready, rate, signature)
+                _state.update { it.copy(done = it.done + 1) }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                errors += "${card.word}: ${error.message}"
+                _state.update { it.copy(failed = it.failed + 1, errors = errors.takeLast(5)) }
             }
-            _state.value = PrepProgress(
-                running = true,
-                total = cards.size,
-                done = done,
-                failed = failed,
-                message = "Preparing offline audio… ${index + 1}/${cards.size}",
-                errors = errors.takeLast(5),
-                signature = signature
-            )
         }
 
         val currentCards = db.cardDao().all()
         val preparedNow = currentCards.count { isPrepared(it, signature) }
-        _state.value = PrepProgress(
-            running = false,
+        val failed = _state.value.failed
+        return PrepProgress(
+            status = PrepStatus.FINISHED,
             total = currentCards.size,
             done = preparedNow,
             failed = failed,
             message = when {
-                preparedNow == currentCards.size ->
-                    "Offline audio is ready for all ${currentCards.size} cards."
+                preparedNow == currentCards.size -> null
                 failed == 0 -> "Cards changed during preparation. Continue preparing offline audio."
                 else -> "$failed card(s) could not be prepared. Check the error details and try again."
             },
-            errors = errors.takeLast(10),
-            signature = signature,
-            finished = true
+            errors = errors.takeLast(10)
         )
     }
 
     private suspend fun prepareCard(
         card: CardEntity,
         ready: TtsState.Ready,
-        settings: com.ankibackground.data.AppSettings,
+        rate: Float,
         signature: String
-    ): Result<Unit> = runCatching {
+    ) {
         val definitions = JsonCodec.list(card.definitionsJson)
             .ifEmpty { listOf(card.translation.ifBlank { card.word }) }
-        val answerPaths = mutableListOf<String>()
-        for (definition in definitions) {
-            val file = tts.cachedFile(
-                store,
-                definition,
-                Locale.US,
-                ready.englishVoice.name,
-                settings.ttsRate
-            )
-            tts.synthesize(
-                definition,
-                Locale.US,
-                ready.englishVoice.name,
-                settings.ttsRate,
-                file
-            ).getOrThrow()
-            answerPaths += store.relative(file)
+        val answerPaths = definitions.map { definition ->
+            synthesize(definition, Locale.US, ready.englishVoice.name, rate)
         }
 
         var wordTtsPath: String? = null
@@ -161,42 +143,14 @@ class AudioPreparer(
             if (card.word.isBlank()) error("Word is empty and no German word recording exists")
             val german = ready.germanVoice
                 ?: error("No offline German voice for fallback word audio")
-            val file = tts.cachedFile(
-                store,
-                card.word,
-                Locale.GERMAN,
-                german.name,
-                settings.ttsRate
-            )
-            tts.synthesize(
-                card.word,
-                Locale.GERMAN,
-                german.name,
-                settings.ttsRate,
-                file
-            ).getOrThrow()
-            wordTtsPath = store.relative(file)
+            wordTtsPath = synthesize(card.word, Locale.GERMAN, german.name, rate)
         }
 
         var exampleTtsPath: String? = null
         if (!store.exists(card.exampleAudioPath) && card.example.isNotBlank()) {
             val german = ready.germanVoice
                 ?: error("No offline German voice for fallback example audio")
-            val file = tts.cachedFile(
-                store,
-                card.example,
-                Locale.GERMAN,
-                german.name,
-                settings.ttsRate
-            )
-            tts.synthesize(
-                card.example,
-                Locale.GERMAN,
-                german.name,
-                settings.ttsRate,
-                file
-            ).getOrThrow()
-            exampleTtsPath = store.relative(file)
+            exampleTtsPath = synthesize(card.example, Locale.GERMAN, german.name, rate)
         }
 
         db.withTransaction {
@@ -216,6 +170,21 @@ class AudioPreparer(
         }
     }
 
+    private suspend fun synthesize(text: String, language: Locale, voice: String, rate: Float): String {
+        // Let the active utterance finish so its cache file can be reused on the next pass.
+        checkForPause()
+        val file = tts.cachedFile(store, text, language, voice, rate)
+        tts.synthesize(text, language, voice, rate, file).getOrThrow()
+        check(file.isFile && file.length() > 0) { "Text-to-speech returned no audio" }
+        return store.relative(file)
+    }
+
+    private fun checkForPause() {
+        if (_state.value.status == PrepStatus.PAUSING) throw PauseRequested()
+    }
+
+    private class PauseRequested : CancellationException()
+
     fun isPrepared(card: CardEntity, signature: String): Boolean {
         if (card.audioSignature != signature) return false
         val answers = JsonCodec.list(card.answerAudioPathsJson)
@@ -230,6 +199,12 @@ class AudioPreparer(
         const val FINISH_PHRASE = "Session complete."
         const val ENDED_PHRASE = "Session ended."
     }
+}
+
+private fun List<CardEntity>.inPreparationOrder(now: Long): List<CardEntity> {
+    val (due, later) = partition { !it.isNew && it.due <= now }
+    val (new, future) = later.partition(CardEntity::isNew)
+    return due.sortedBy(CardEntity::due) + new + future
 }
 
 internal fun CardEntity.hasSameAudioInputs(other: CardEntity): Boolean =
