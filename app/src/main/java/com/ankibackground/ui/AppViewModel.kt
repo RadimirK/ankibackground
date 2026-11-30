@@ -10,6 +10,7 @@ import androidx.room.withTransaction
 import com.ankibackground.App
 import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.audio.TtsState
+import com.ankibackground.audio.isCardAudioReady
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ImportStateEntity
@@ -18,6 +19,7 @@ import com.ankibackground.data.SessionStateEntity
 import com.ankibackground.data.StudyCounts
 import com.ankibackground.data.VolumeKeyAction
 import com.ankibackground.data.VolumeKeyGesture
+import com.ankibackground.session.SessionControl
 import com.ankibackground.session.SessionService
 import com.ankibackground.session.SessionSnapshot
 import com.ankibackground.srs.FsrsScheduler
@@ -32,10 +34,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+data class BackupStatus(val busy: Boolean = false, val message: String? = null)
 
 enum class VoiceCheckStatus { Idle, Checking, Finished }
 
@@ -52,7 +57,9 @@ data class LibraryUi(
     val sessionPaused: Boolean = false,
     val importState: ImportStateEntity? = null,
     val importing: Boolean = false,
-    val tts: TtsState = TtsState.Initializing
+    val tts: TtsState = TtsState.Initializing,
+    val sessionResultAvailable: Boolean = false,
+    val nextRepeatAt: Long? = null
 ) {
     val hasDeck: Boolean get() = deck != null && total > 0
     val remaining: Int get() = due + newAvailable
@@ -63,7 +70,8 @@ private data class LibraryBase(
     val deck: DeckEntity?,
     val counts: StudyCounts,
     val audioSignature: String?,
-    val settings: AppSettings
+    val settings: AppSettings,
+    val nextRepeatAt: Long?
 )
 
 private data class LibraryExtra(
@@ -81,16 +89,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val signatureFlow = combine(graph.tts.state, graph.settings.settings) { tts, settings ->
         graph.tts.studyAudioSignature(tts, settings)
     }.distinctUntilChanged()
-    private val countsFlow = combine(nowFlow, signatureFlow, graph.importDao().observeDeck()) { now, signature, deck ->
+    private val baseFlow = combine(nowFlow, signatureFlow, graph.importDao().observeDeck()) { now, signature, deck ->
         Triple(now, signature, deck)
     }.flatMapLatest { (now, signature, deck) ->
-        QueuePolicy.observeStudyCounts(graph.cardDao(), now, signature, deck?.id)
-            .map { Triple(deck, it, signature) }
+        val cards = graph.cardDao()
+        combine(
+            QueuePolicy.observeStudyCounts(cards, now, signature, deck?.id, deck?.learnAheadMinutes ?: 20) {
+                graph.store.isCardAudioReady(it, signature)
+            },
+            deck?.let { cards.observeNextRepeat(it.id, now) } ?: flowOf(null),
+            graph.settings.settings
+        ) { counts, nextRepeatAt, settings -> LibraryBase(deck, counts, signature, settings, nextRepeatAt) }
     }
-    private val baseFlow = combine(
-        countsFlow,
-        graph.settings.settings
-    ) { (deck, counts, signature), settings -> LibraryBase(deck, counts, signature, settings) }
     private val extraFlow = combine(
         graph.sessionDao().observe(),
         graph.importDao().observe(),
@@ -117,7 +127,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             sessionPaused = extra.session?.paused == true,
             importState = extra.importState,
             importing = extra.importing,
-            tts = extra.tts
+            tts = extra.tts,
+            sessionResultAvailable = extra.session?.let {
+                !it.active && it.finishedAt != null && it.undoPresentationId != null
+            } == true && !extra.importing,
+            nextRepeatAt = base.nextRepeatAt
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUi())
 
@@ -130,6 +144,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val importProgress = graph.importer.state
     val decks = graph.importDao().observeDecks()
     val prepProgress = graph.preparer.state
+    private val _audioStorage = MutableStateFlow(AudioStorageUi())
+    internal val audioStorage = _audioStorage.asStateFlow()
     val ttsState: StateFlow<TtsState> = graph.tts.state
     private val _voiceCheckStatus = MutableStateFlow(VoiceCheckStatus.Idle)
     val voiceCheckStatus = _voiceCheckStatus.asStateFlow()
@@ -146,7 +162,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _backupStatus = MutableStateFlow(BackupStatus())
+    val backupStatus = _backupStatus.asStateFlow()
+
+    fun writeBackup(uri: Uri, includeTts: Boolean) = runBackupOperation("Backup saved.") {
+        val output = requireNotNull(context.contentResolver.openOutputStream(uri, "wt")) { "Cannot open the selected file." }
+        output.use { graph.backup.export(it, includeTts) }
+    }
+
+    fun restoreBackup(uri: Uri) = runBackupOperation("Decks, reviews and settings restored.") {
+        val input = requireNotNull(context.contentResolver.openInputStream(uri)) { "Cannot open the selected file." }
+        input.use { graph.backup.restore(it) }
+        graph.engine.resetAfterBackupRestore()
+        graph.preparer.resetProgress()
+        graph.tts.refreshVoiceSelection()
+    }
+
+    private fun runBackupOperation(success: String, operation: suspend () -> Unit) {
+        if (_backupStatus.value.busy) return
+        if (library.value.sessionActive || prepProgress.value.status.working || importProgress.value.running) {
+            _backupStatus.value = BackupStatus(message = "Finish your session and pause audio preparation before continuing.")
+            return
+        }
+        _backupStatus.value = BackupStatus(busy = true)
+        viewModelScope.launch {
+            try {
+                operation()
+                _backupStatus.value = BackupStatus(message = success)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _backupStatus.value = BackupStatus()
+                throw e
+            } catch (e: Exception) {
+                _backupStatus.value = BackupStatus(message = e.message ?: "Backup operation failed.")
+            }
+        }
+    }
+
     fun importDeck(uri: Uri) {
+        if (_backupStatus.value.busy) return
         if (library.value.sessionActive || prepProgress.value.status.working || importProgress.value.running) return
         graph.preparer.resetProgress()
         graph.importer.start(uri)
@@ -165,7 +218,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun prepareAudio() {
-        if (!importProgress.value.running) graph.preparer.start()
+        if (!_backupStatus.value.busy && !importProgress.value.running) graph.preparer.start()
+    }
+
+    fun retryFailedAudio() {
+        if (!_backupStatus.value.busy && !importProgress.value.running) graph.preparer.start(retryFailedOnly = true)
+    }
+
+    internal fun refreshAudioStorage() = viewModelScope.launch {
+        if (_audioStorage.value.cleaning) return@launch
+        _audioStorage.value = _audioStorage.value.copy(bytes = graph.preparer.storageBytes())
+    }
+
+    internal fun cleanAudioStorage() {
+        if (_audioStorage.value.cleaning || _backupStatus.value.busy || library.value.sessionActive ||
+            importProgress.value.running || prepProgress.value.status.working
+        ) return
+        _audioStorage.value = _audioStorage.value.copy(cleaning = true, removedBytes = null, error = null)
+        viewModelScope.launch {
+            try {
+                val removedBytes = graph.preparer.cleanUnreferencedAudio()
+                _audioStorage.value = AudioStorageUi(bytes = graph.preparer.storageBytes(), removedBytes = removedBytes)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _audioStorage.value = _audioStorage.value.copy(
+                    cleaning = false, error = error.message ?: "Audio cleanup failed."
+                )
+            }
+        }
     }
 
     fun pauseAudioPreparation() {
@@ -173,20 +254,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startSession() {
-        if (!importProgress.value.running) SessionService.start(context)
+        if (!_backupStatus.value.busy && !importProgress.value.running) SessionService.start(context)
     }
 
-    fun reveal() = graph.engine.reveal(session.value.presentationId)
-    fun gradeGood() = graph.engine.grade(session.value.presentationId, Rating.GOOD)
-    fun gradeAgain() = graph.engine.grade(session.value.presentationId, Rating.AGAIN)
-    fun resume() = graph.engine.resumeSession()
-    fun pause() = graph.engine.pause()
+    internal fun control(snapshot: SessionSnapshot, action: SessionControl) =
+        graph.engine.onControl(action, snapshot.controlId)
+
+    fun grade(snapshot: SessionSnapshot, rating: Rating) =
+        graph.engine.gradeFromControl(snapshot.controlId, rating)
+
     fun replay() = graph.engine.replay()
-    fun finish() = graph.engine.finishSession()
-
-    fun dismissResult() {
-        SessionService.send(context, SessionService.ACTION_DISMISS)
+    fun undoGrade(snapshot: SessionSnapshot) {
+        if (!_backupStatus.value.busy && !importProgress.value.running) SessionService.undo(context, snapshot)
     }
+    fun restoreResult() = graph.engine.restoreResult()
+    fun dismissResult() = graph.engine.dismissResult()
 
     fun setStudySettings(deckId: Long, dailyNewLimit: Int?, desiredRetentionPercent: Int) = viewModelScope.launch {
         graph.importDao().setStudySettings(
@@ -196,6 +278,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 FsrsScheduler.MIN_DESIRED_RETENTION_PERCENT, FsrsScheduler.MAX_DESIRED_RETENTION_PERCENT
             )
         )
+    }
+
+    fun setQueueOptions(deckId: Long, learning: String, relearning: String, ahead: Int, order: String) = viewModelScope.launch {
+        graph.importDao().setQueueOptions(deckId, learning, relearning, ahead, order)
     }
 
     fun setFsrsWeights(deckId: Long, weights: String?) = viewModelScope.launch {
@@ -233,6 +319,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSideButtonsEnabled(value: Boolean) = viewModelScope.launch {
         graph.settings.setSideButtonsEnabled(value)
+    }
+
+    fun setFourRatingsEnabled(value: Boolean) = viewModelScope.launch {
+        graph.settings.setFourRatingsEnabled(value)
     }
 
     fun setVolumeKeyAction(gesture: VolumeKeyGesture, action: VolumeKeyAction) = viewModelScope.launch {

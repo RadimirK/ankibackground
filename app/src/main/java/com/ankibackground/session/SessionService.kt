@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -29,7 +30,6 @@ import com.ankibackground.App
 import com.ankibackground.R
 import com.ankibackground.audio.ExoAudioPlayer
 import com.ankibackground.ui.MainActivity
-import io.github.openspacedrepetition.Rating
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,14 +53,6 @@ class SessionService : MediaSessionService() {
 
     private val graph get() = (application as App).graph
     private val engine get() = graph.engine
-
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> engine.onAudioInterrupted()
-        }
-    }
 
     private val mediaSessionCallback = object : MediaSession.Callback {
         override fun onMediaButtonEvent(
@@ -93,25 +85,25 @@ class SessionService : MediaSessionService() {
             val snapshot = engine.state.value
             return when (keyCode) {
                 KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                    engine.grade(snapshot.presentationId, Rating.GOOD)
+                    engine.onControl(SessionControl.GOOD, snapshot.controlId)
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                    engine.grade(snapshot.presentationId, Rating.AGAIN)
+                    engine.onControl(SessionControl.AGAIN, snapshot.controlId)
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_PLAY,
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                 KeyEvent.KEYCODE_HEADSETHOOK -> {
                     when (snapshot.phase) {
-                        Phase.PAUSED -> engine.resumeSession()
-                        Phase.QUESTION -> engine.reveal(snapshot.presentationId)
+                        Phase.PAUSED -> engine.onControl(SessionControl.RESUME, snapshot.controlId)
+                        Phase.QUESTION -> engine.onControl(SessionControl.REVEAL, snapshot.controlId)
                         else -> Unit
                     }
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                    engine.pause()
+                    engine.onControl(SessionControl.PAUSE, snapshot.controlId)
                     true
                 }
                 else -> true
@@ -123,7 +115,6 @@ class SessionService : MediaSessionService() {
         super.onCreate()
         createChannel()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        requestAudioFocus()
         ContextCompat.registerReceiver(
             this,
             noisyReceiver,
@@ -146,11 +137,11 @@ class SessionService : MediaSessionService() {
         mediaSession = MediaSession.Builder(this, exoPlayer)
             .setCallback(mediaSessionCallback)
             .build()
-        engine.attachPlayer(audioPlayer)
-        engine.onSessionFinished = { scheduleStop() }
+        engine.attachPlayer(audioPlayer, ::requestAudioFocus, ::abandonAudioFocus)
 
         stateJob = scope.launch {
             engine.state.collect { snapshot ->
+                if (!foreground && !snapshot.active) return@collect
                 when {
                     snapshot.active -> {
                         cancelStop()
@@ -159,6 +150,10 @@ class SessionService : MediaSessionService() {
                     snapshot.phase == Phase.FINISHED -> {
                         showForeground(snapshot)
                         scheduleStop()
+                    }
+                    snapshot.phase == Phase.IDLE && foreground -> {
+                        removeForeground()
+                        stopSelf()
                     }
                 }
             }
@@ -171,34 +166,20 @@ class SessionService : MediaSessionService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         val action = intent?.action
-        if (action == null) {
-            return START_NOT_STICKY
-        }
-        if (action != ACTION_START && action != ACTION_DISMISS) {
-            if (engine.state.value.active) {
-                cancelStop()
-                showForeground(engine.state.value)
-            } else {
-                stopSelf()
-                return START_NOT_STICKY
-            }
-        }
-        when (action) {
-            ACTION_START -> {
-                cancelStop()
-                showForeground(engine.state.value)
-                engine.startSession()
-            }
-            ACTION_RESUME -> engine.resumeSession()
-            ACTION_REVEAL -> engine.reveal(intent.getStringExtra(EXTRA_PRESENTATION))
-            ACTION_GOOD -> engine.grade(intent.getStringExtra(EXTRA_PRESENTATION), Rating.GOOD)
-            ACTION_AGAIN -> engine.grade(intent.getStringExtra(EXTRA_PRESENTATION), Rating.AGAIN)
-            ACTION_PAUSE -> engine.pause()
-            ACTION_FINISH -> engine.finishSession()
-            ACTION_DISMISS -> {
-                engine.dismissResult()
-                removeForeground()
-                stopSelf()
+        val snapshot = engine.state.value
+        if (action == ACTION_START) {
+            cancelStop()
+            showForeground(snapshot)
+            engine.startSession()
+        } else if (action != null) {
+            val control = SessionControl.fromIntentAction(action)
+            val controlId = intent?.data?.lastPathSegment
+            if (control != null && CommandGate.acceptsControl(controlId, snapshot)) {
+                if (!foreground) showForeground(snapshot)
+                if (snapshot.phase == Phase.FINISHED) scheduleStop()
+                engine.onControl(control, controlId)
+            } else if (!snapshot.active && !foreground) {
+                stopSelf(startId)
             }
         }
         return START_NOT_STICKY
@@ -224,11 +205,9 @@ class SessionService : MediaSessionService() {
         scope.cancel()
         cancelStop()
         runCatching { unregisterReceiver(noisyReceiver) }
-        engine.onSessionFinished = null
         engine.detachPlayer()
         mediaSession.release()
         exoPlayer.release()
-        abandonAudioFocus()
         removeForeground()
         super.onDestroy()
     }
@@ -305,44 +284,19 @@ class SessionService : MediaSessionService() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
 
-        if (snapshot.active) {
-            when (snapshot.phase) {
-                Phase.QUESTION -> builder.addAction(
-                    R.drawable.ic_stat_study,
-                    "Reveal",
-                    actionIntent(ACTION_REVEAL, snapshot.presentationId)
+        if (snapshot.controlId != null) {
+            val controls = when (snapshot.phase) {
+                Phase.QUESTION -> listOf(SessionControl.REVEAL, SessionControl.PAUSE, SessionControl.FINISH)
+                Phase.ANSWER -> listOf(
+                    SessionControl.GOOD, SessionControl.AGAIN, SessionControl.PAUSE, SessionControl.FINISH
                 )
-                Phase.ANSWER -> {
-                    builder.addAction(
-                        R.drawable.ic_stat_study,
-                        "Good",
-                        actionIntent(ACTION_GOOD, snapshot.presentationId)
-                    )
-                    builder.addAction(
-                        R.drawable.ic_stat_study,
-                        "Again",
-                        actionIntent(ACTION_AGAIN, snapshot.presentationId)
-                    )
-                }
-                Phase.PAUSED -> builder.addAction(
-                    R.drawable.ic_stat_study,
-                    "Resume",
-                    actionIntent(ACTION_RESUME, snapshot.presentationId)
-                )
-                else -> Unit
+                Phase.PAUSED -> listOf(SessionControl.RESUME, SessionControl.FINISH)
+                Phase.FINISHED -> if (snapshot.canUndo) listOf(SessionControl.UNDO) else emptyList()
+                else -> emptyList()
             }
-            if (snapshot.phase != Phase.PAUSED) {
-                builder.addAction(
-                    R.drawable.ic_stat_study,
-                    "Pause",
-                    actionIntent(ACTION_PAUSE, snapshot.presentationId)
-                )
+            controls.forEach { control ->
+                builder.addAction(R.drawable.ic_stat_study, control.label, actionIntent(this, control, snapshot))
             }
-            builder.addAction(
-                R.drawable.ic_stat_study,
-                "Finish",
-                actionIntent(ACTION_FINISH, snapshot.presentationId)
-            )
         }
         return builder.build()
     }
@@ -354,19 +308,6 @@ class SessionService : MediaSessionService() {
         return PendingIntent.getActivity(
             this,
             1,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
-
-    private fun actionIntent(action: String, presentationId: String?): PendingIntent {
-        val intent = Intent(this, SessionService::class.java).apply {
-            this.action = action
-            putExtra(EXTRA_PRESENTATION, presentationId)
-        }
-        return PendingIntent.getForegroundService(
-            this,
-            action.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -387,49 +328,77 @@ class SessionService : MediaSessionService() {
         }
     }
 
-    private fun requestAudioFocus() {
+    private fun requestAudioFocus(): Boolean {
+        if (focusRequest != null) return true
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
-        focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        lateinit var request: AudioFocusRequest
+        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(attributes)
-            .setOnAudioFocusChangeListener(focusListener)
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener({ change ->
+                if (focusRequest === request && change in FOCUS_LOSSES) {
+                    abandonAudioFocus()
+                    engine.onAudioInterrupted()
+                }
+            }, handler)
             .build()
-        audioManager.requestAudioFocus(focusRequest!!)
+        if (audioManager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+        focusRequest = request
+        return true
     }
 
     private fun abandonAudioFocus() {
-        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        val request = focusRequest ?: return
         focusRequest = null
+        audioManager.abandonAudioFocusRequest(request)
     }
 
     companion object {
         const val ACTION_START = "com.ankibackground.action.START"
-        const val ACTION_RESUME = "com.ankibackground.action.RESUME"
-        const val ACTION_REVEAL = "com.ankibackground.action.REVEAL"
-        const val ACTION_GOOD = "com.ankibackground.action.GOOD"
-        const val ACTION_AGAIN = "com.ankibackground.action.AGAIN"
-        const val ACTION_PAUSE = "com.ankibackground.action.PAUSE"
-        const val ACTION_FINISH = "com.ankibackground.action.FINISH"
-        const val ACTION_DISMISS = "com.ankibackground.action.DISMISS"
-        const val EXTRA_PRESENTATION = "presentation_id"
-
         private const val CHANNEL_ID = "study_session"
         private const val NOTIFICATION_ID = 4101
         private const val STOP_DELAY_MS = 4_000L
+        private val FOCUS_LOSSES = setOf(
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+        )
 
         fun start(context: Context) {
             val intent = Intent(context, SessionService::class.java).setAction(ACTION_START)
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun send(context: Context, action: String, presentationId: String? = null) {
-            val intent = Intent(context, SessionService::class.java).apply {
-                this.action = action
-                putExtra(EXTRA_PRESENTATION, presentationId)
+        internal fun undo(context: Context, snapshot: SessionSnapshot) {
+            if (snapshot.canUndo && snapshot.controlId != null) {
+                ContextCompat.startForegroundService(context, controlIntent(context, SessionControl.UNDO, snapshot))
             }
-            context.startService(intent)
+        }
+
+        internal fun actionIntent(
+            context: Context,
+            action: SessionControl,
+            snapshot: SessionSnapshot
+        ): PendingIntent =
+            PendingIntent.getForegroundService(
+                context, 0, controlIntent(context, action, snapshot), PendingIntent.FLAG_IMMUTABLE
+            )
+
+        private fun controlIntent(context: Context, action: SessionControl, snapshot: SessionSnapshot): Intent {
+            // Android's PendingIntent identity includes the action and data URI. Each notification
+            // control must keep its original presentation and phase even after a new one is posted.
+            val identity = Uri.Builder()
+                .scheme("anki-background")
+                .authority("session")
+                .appendPath(snapshot.presentationId ?: "result")
+                .appendPath(checkNotNull(snapshot.controlId))
+                .build()
+            return Intent(context, SessionService::class.java)
+                .setAction(action.intentAction)
+                .setData(identity)
         }
     }
 }

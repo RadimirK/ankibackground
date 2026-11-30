@@ -62,7 +62,11 @@ private fun AppRoot() {
                     viewModel.startSession()
                     navController.navigate("session")
                 },
-                onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } }
+                onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } },
+                onOpenSessionResult = {
+                    viewModel.restoreResult()
+                    navController.navigate("session")
+                }
             )
         }
         composable("session") {

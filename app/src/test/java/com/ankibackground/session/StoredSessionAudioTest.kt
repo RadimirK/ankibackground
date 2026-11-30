@@ -4,12 +4,17 @@ import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.audio.AudioPart
 import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.audio.TtsManager
+import com.ankibackground.audio.writeTestWav
 import com.ankibackground.data.AppSettings
+import com.ankibackground.data.CACHED_AUDIO_SIGNATURE
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.JsonCodec
 import com.ankibackground.data.Side
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -93,7 +98,7 @@ class StoredSessionAudioTest {
             answerAudioPathsJson = JsonCodec.encodeList(listOf(store.relative(synthesized)))
         )
 
-        assertNull(audio.currentSignature(AppSettings()))
+        assertEquals(CACHED_AUDIO_SIGNATURE, audio.currentSignature(AppSettings()))
         assertEquals(listOf(word, sentence), audio.filesForSide(japanese, Side.QUESTION, true))
         assertEquals(listOf(word), audio.filesForSide(japanese, Side.QUESTION, false))
         assertEquals(listOf(explanation), audio.filesForSide(japanese, Side.ANSWER, true))
@@ -163,7 +168,50 @@ class StoredSessionAudioTest {
         assertNull(audio.finishFile(manual = true, ttsRate = 1.0f))
     }
 
+    @Test
+    fun silentCustomSideFallsBackToTheDefaultAudioForThatSide() {
+        val sentence = media("japanese-sentence.mp3")
+        val explanation = media("explanation.mp3")
+        val sentenceOnly = card.copy(
+            sourceLanguage = "ja",
+            exampleAudioPath = store.relative(sentence),
+            explanationAudioPath = store.relative(explanation)
+        )
+        val order = PlaybackOrder(
+            question = listOf(AudioPart.EXAMPLE, AudioPart.DEFINITIONS),
+            answer = listOf(AudioPart.WORD)
+        )
+
+        assertEquals(listOf(sentence, explanation), audio.filesForSide(sentenceOnly, Side.QUESTION, false, order))
+        assertEquals(listOf(explanation), audio.filesForSide(sentenceOnly, Side.ANSWER, false, order))
+
+        val exampleOnAnswer = PlaybackOrder(
+            question = listOf(AudioPart.WORD, AudioPart.DEFINITIONS),
+            answer = listOf(AudioPart.EXAMPLE)
+        )
+        assertEquals(listOf(explanation), audio.filesForSide(sentenceOnly, Side.QUESTION, false, exampleOnAnswer))
+        assertEquals(listOf(sentence), audio.filesForSide(sentenceOnly, Side.ANSWER, false, exampleOnAnswer))
+    }
+
+    @Test
+    fun previousSynthesisWorksWithoutTtsOnlyWhenTheReferencedWavIsValid() = runBlocking {
+        val word = media("word.mp3")
+        val answer = media("previous-voice-answer.wav")
+        val cached = card.copy(
+            wordAudioPath = store.relative(word),
+            answerAudioPathsJson = JsonCodec.encodeList(listOf(store.relative(answer))),
+            audioSignature = "previous-voice"
+        )
+        val signature = audio.currentSignature(AppSettings())
+        assertTrue(audio.isReady(cached, signature))
+        assertEquals(listOf(answer), audio.filesForSide(cached, Side.ANSWER, false))
+
+        answer.writeText("interrupted WAV")
+        assertFalse(audio.isReady(cached, signature))
+        assertEquals(emptyList<File>(), audio.filesForSide(cached, Side.ANSWER, false))
+    }
+
     private fun media(name: String): File = File(store.mediaDir, name).apply {
-        writeBytes(byteArrayOf(1))
+        if (extension == "wav") writeTestWav() else writeBytes(byteArrayOf(1))
     }
 }

@@ -75,6 +75,16 @@ class VolumeKeyGateTest {
         assertEquals(Result.Command(VolumeKeyGesture.UP_PRESS), up(KEY_VOLUME_UP, 1100, 1550))
     }
 
+    @Test
+    fun interruptedGestureDoesNotDispatchAfterTheServiceResumes() {
+        assertEquals(Result.Tracking, down(KEY_VOLUME_UP, 1000))
+        gate.cancelPending()
+        assertEquals(Result.Consumed, gate.onHold(KEY_VOLUME_UP, 1000, 1500, true))
+        assertEquals(Result.Consumed, up(KEY_VOLUME_UP, 1000, 1700))
+        assertEquals(Result.Tracking, down(KEY_VOLUME_DOWN, 1800))
+        assertEquals(Result.Command(VolumeKeyGesture.DOWN_PRESS), up(KEY_VOLUME_DOWN, 1800, 1900))
+    }
+
     private fun down(keyCode: Int, at: Long, active: Boolean = true): Result =
         gate.onKeyEvent(keyCode, ACTION_DOWN, 0, at, at, active)
 

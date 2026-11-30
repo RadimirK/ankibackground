@@ -2,7 +2,9 @@ package com.ankibackground.srs
 
 import androidx.room.Room
 import com.ankibackground.data.AppDatabase
+import com.ankibackground.data.CACHED_AUDIO_SIGNATURE
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ReviewEntity
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -73,6 +75,73 @@ class QueuePolicyTest {
 
     private suspend fun next(dailyNewLimit: Int = 1, justReviewedId: Long? = null): CardEntity? =
         QueuePolicy.next(db.cardDao(), now, dailyNewLimit, signature, justReviewedId)
+
+    @Test
+    fun mixedOrderAlternatesAcrossGradedPresentations() = runBlocking {
+        db.importDao().putDeck(com.ankibackground.data.DeckEntity(1, "Study", 2, null, now, newCardOrder = "MIXED"))
+        db.cardDao().insert(card(1, due = now - minute))
+        db.cardDao().insert(card(2))
+        val review = ReviewEntity("first", 1, "guid:1", now, now, 3, false, today,
+            2, 2, 2.0, 3.0, 4.0, 4.0, now, tomorrow)
+        assertEquals(1L, next()?.id)
+        db.reviewDao().insert(review)
+        assertEquals(2L, next()?.id)
+        db.reviewDao().insert(review.copy(presentationId = "second", cardId = 2, wasNew = true, ratedAt = now + 1))
+        assertEquals(1L, next()?.id)
+    }
+
+    @Test
+    fun preparationFollowsMixedQueueWithLearningPriorityAndDailyNewLimit() = runBlocking {
+        val cards = db.cardDao()
+        val deck = DeckEntity(1, "Study", 9, null, now, newCardOrder = "MIXED")
+        db.importDao().putDeck(deck)
+        cards.insert(card(1, due = now - minute))
+        cards.insert(card(2, due = now - minute / 2))
+        cards.insert(card(3))
+        cards.insert(card(4))
+        cards.insert(card(5))
+        cards.insert(card(6, due = now - 1, state = 1, lastReview = now - 1))
+        cards.insert(card(7, due = now + minute, state = 1, lastReview = now))
+        cards.insert(card(8, due = tomorrow))
+        cards.insert(card(9).copy(suspended = true))
+
+        val order = QueuePolicy.preparationOrder(cards, now, dailyNewLimit = 2, deck = deck)
+        assertEquals(listOf(6L, 3L, 1L, 4L, 2L, 7L, 5L, 8L, 9L), order.map { it.id })
+    }
+
+    @Test
+    fun offlineQueueSkipsUnusableAudioDespiteSavedSignatures() = runBlocking {
+        val cards = db.cardDao()
+        cards.insert(card(1, due = now - 1, audioSignature = "previous"))
+        cards.insert(card(2, due = now, audioSignature = "previous"))
+        cards.insert(card(3))
+
+        val next = QueuePolicy.next(cards, now, 0, CACHED_AUDIO_SIGNATURE) { it.id != 1L }
+        val counts = QueuePolicy.observeStudyCounts(cards, now, CACHED_AUDIO_SIGNATURE) { it.id != 1L }.first()
+
+        assertEquals(2L, next?.id)
+        assertEquals(1, counts.preparedDue)
+        assertEquals(2, counts.prepared)
+    }
+
+    @Test
+    fun deckOrderLearnAheadAndSuspensionApplyToRealQueue() = runBlocking {
+        val cards = db.cardDao()
+        val decks = db.importDao()
+        decks.putDeck(com.ankibackground.data.DeckEntity(1, "Study", 5, null, now))
+        cards.insert(card(1, due = now - 1).copy(suspended = true))
+        cards.insert(card(2).copy(suspended = true))
+        cards.insert(card(3, due = now - 1))
+        cards.insert(card(4))
+        cards.insert(card(5, due = now + minute, state = 1, lastReview = now))
+        assertEquals(3L, next()?.id)
+        decks.setQueueOptions(1, "1 10", "10", 0, "NEW_FIRST")
+        assertEquals(4L, next()?.id)
+        cards.update(card(3, due = tomorrow))
+        assertNull(next(dailyNewLimit = 0))
+        decks.setQueueOptions(1, "1 10", "10", 20, "MIXED")
+        assertEquals(5L, next(dailyNewLimit = 0)?.id)
+    }
 
     @Test
     fun dueReviewsComeBeforeNewCardsAndFollowDueThenDeckOrder() = runBlocking {

@@ -45,7 +45,7 @@ object FsrsScheduler {
         1.8722, 0.1666, 0.796, 1.4835, 0.0614, 0.2629, 1.6483, 0.6014,
         1.8729, 0.5425, 0.0912, 0.0658, 0.1542
     )
-    private val defaultScheduler = buildScheduler(DESIRED_RETENTION, ankiWeights)
+    private val defaultScheduler = buildScheduler(DESIRED_RETENTION, ankiWeights, null, null)
 
     fun schedule(
         card: CardEntity,
@@ -53,12 +53,15 @@ object FsrsScheduler {
         nowMillis: Long,
         desiredRetentionPercent: Int = DEFAULT_DESIRED_RETENTION_PERCENT,
         fsrsWeights: String? = null,
-        zone: ZoneId = ZoneId.systemDefault()
+        zone: ZoneId = ZoneId.systemDefault(),
+        learningSteps: String? = null,
+        relearningSteps: String? = null
     ): ScheduledCard {
         val now = Instant.ofEpochMilli(nowMillis)
         val today = StudyDay.date(nowMillis, zone)
         val previousReviewDay = card.lastReview?.let { StudyDay.date(it, zone) }
         val elapsedDays = previousReviewDay?.let { DAYS.between(it, today).coerceAtLeast(0) } ?: 0
+        val deckScheduler = schedulerFor(desiredRetentionPercent, fsrsWeights, learningSteps, relearningSteps)
         val builder = Card.builder()
             .cardId(card.id.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
             .due(Instant.ofEpochMilli(if (card.isNew) nowMillis else card.due))
@@ -69,13 +72,15 @@ object FsrsScheduler {
             // java-fsrs measures whole 24-hour intervals between instants.
             builder
                 .state(stateOf(card.fsrsState))
-                .step(card.fsrsStep)
+                .step(card.fsrsStep?.let { step ->
+                    val size = if (card.fsrsState == 3) deckScheduler.relearningSteps.size else deckScheduler.learningSteps.size
+                    step.coerceIn(0, (size - 1).coerceAtLeast(0))
+                })
                 .stability(card.stability?.coerceIn(Scheduler.STABILITY_MIN, MAX_REVIEW_DAYS.toDouble()))
                 .difficulty(card.difficulty?.coerceIn(1.0, 10.0))
                 .lastReview(now.minus(elapsedDays, DAYS))
         }
 
-        val deckScheduler = schedulerFor(desiredRetentionPercent, fsrsWeights)
         val before = builder.build()
         val scheduled = deckScheduler.reviewCard(before, rating, now).card
         val stability = ankiStability(before, scheduled, rating, elapsedDays)
@@ -177,23 +182,32 @@ object FsrsScheduler {
         return (adjusted + weights[7] * (initialEasy - adjusted)).coerceIn(1.0, 10.0)
     }
 
-    private fun schedulerFor(desiredRetentionPercent: Int, fsrsWeights: String?): Scheduler {
+    private fun schedulerFor(desiredRetentionPercent: Int, fsrsWeights: String?, learning: String?, relearning: String?): Scheduler {
         val retention = desiredRetentionPercent
             .coerceIn(MIN_DESIRED_RETENTION_PERCENT, MAX_DESIRED_RETENTION_PERCENT) / 100.0
         val parameters = fsrsWeights?.let { FsrsWeights.parse(it).getOrNull()?.toDoubleArray() }
-        if (retention == DESIRED_RETENTION && parameters == null) return defaultScheduler
-        return buildScheduler(retention, parameters ?: ankiWeights)
+        if (retention == DESIRED_RETENTION && parameters == null && learning == null && relearning == null) return defaultScheduler
+        return buildScheduler(retention, parameters ?: ankiWeights, learning, relearning)
     }
 
-    private fun buildScheduler(retention: Double, parameters: DoubleArray): Scheduler =
+    private fun buildScheduler(retention: Double, parameters: DoubleArray, learning: String?, relearning: String?): Scheduler =
         Scheduler.builder()
             .parameters(parameters)
             .desiredRetention(retention)
-            .learningSteps(arrayOf(Duration.ofMinutes(1), Duration.ofMinutes(10)))
-            .relearningSteps(arrayOf(Duration.ofMinutes(10)))
+            .learningSteps(parseSteps(learning ?: "1 10") ?: parseSteps("1 10")!!)
+            .relearningSteps(parseSteps(relearning ?: "10") ?: arrayOf(Duration.ofMinutes(10)))
             .maximumInterval(MAX_REVIEW_DAYS)
             .enableFuzzing(false)
             .build()
+
+    internal fun parseSteps(text: String): Array<Duration>? {
+        if (text.isBlank()) return emptyArray()
+        return text.trim().split(Regex("\\s+")).map {
+            val minutes = it.toDoubleOrNull() ?: return null
+            if (!minutes.isFinite() || minutes <= 0 || minutes > MAX_REVIEW_DAYS * 1440.0) return null
+            Duration.ofMillis((minutes * 60_000).toLong().coerceAtLeast(1))
+        }.toTypedArray()
+    }
 
     fun stateOf(value: Int): State = when (value) {
         2 -> State.REVIEW

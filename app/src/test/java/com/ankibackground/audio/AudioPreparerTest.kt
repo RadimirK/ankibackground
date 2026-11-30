@@ -9,12 +9,14 @@ import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.JsonCodec
+import com.ankibackground.data.PreparationRunEntity
 import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -25,6 +27,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -157,6 +160,151 @@ class AudioPreparerTest {
         }
     }
 
+    @Test
+    fun processInterruptionRestoresProgressAndKeepsTheCompletedClipDuringCleanup() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val originalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val restartedScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            withTimeout(10_000) {
+                val settings = SettingsRepository(context)
+                val store = AudioAssetStore(context)
+                val tts = TtsManager(context) { settings.current() }
+                val ready = startTts(tts)
+                val word = store.relative(File(store.mediaDir, "shared-word.mp3").apply { writeText("word") })
+                val first = db.cardDao().insert(card(1, word, "complete before interruption"))
+                db.cardDao().insert(card(2, word, "cached before interruption", "interrupted"))
+
+                AudioPreparer(db, store, tts, settings, originalScope).start()
+                completeNext(AudioPreparer.FINISH_PHRASE)
+                completeNext(AudioPreparer.ENDED_PHRASE)
+                completeNext("complete before interruption")
+                completeNext("cached before interruption")
+                nextClip("interrupted")
+                originalScope.cancel()
+                originalScope.coroutineContext[Job]?.join()
+
+                val cached = tts.cachedFile(
+                    store, "cached before interruption", Locale.US, ready.englishVoice.name, settings.current().ttsRate
+                )
+                val unused = File(store.ttsDir, "unused.wav").apply { writeTestWav() }
+                val restarted = AudioPreparer(db, store, tts, settings, restartedScope)
+                val paused = restarted.state.first { it.status == PrepStatus.PAUSED }
+                assertEquals(1, paused.done)
+                assertEquals(2, paused.total)
+                val previous = db.cardDao().byId(first)
+                assertEquals(unused.length(), restarted.cleanUnreferencedAudio())
+                assertTrue(cached.isValidWav())
+                assertFalse(unused.exists())
+
+                restarted.start()
+                completeNext("interrupted")
+                val done = restarted.state.first { it.status == PrepStatus.FINISHED }
+                assertEquals(2, done.done)
+                assertEquals(previous, db.cardDao().byId(first))
+                assertEquals("[]", db.preparationRunDao().get(0L)?.protectedPathsJson)
+            }
+        } finally {
+            originalScope.cancel()
+            restartedScope.cancel()
+            db.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun retryOnlyAttemptsPersistedFailedCards() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val originalScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val restartedScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            withTimeout(10_000) {
+                val settings = SettingsRepository(context)
+                val store = AudioAssetStore(context)
+                val tts = TtsManager(context) { settings.current() }
+                startTts(tts)
+                val word = store.relative(File(store.mediaDir, "word.mp3").apply { writeText("word") })
+                val failure = db.cardDao().insert(card(1, word, "fail then retry"))
+                val original = AudioPreparer(db, store, tts, settings, originalScope)
+                original.start()
+                completeNext(AudioPreparer.FINISH_PHRASE)
+                completeNext(AudioPreparer.ENDED_PHRASE)
+                nextClip("fail then retry").fail()
+                val failed = original.state.first { it.status == PrepStatus.FINISHED }
+                assertEquals(listOf("Wort 1: TTS synthesis failed"), failed.errors)
+                originalScope.cancel()
+
+                val untouched = db.cardDao().insert(card(2, word, "not part of retry"))
+                val restarted = AudioPreparer(db, store, tts, settings, restartedScope)
+                assertEquals(failed.errors, restarted.state.first { it.status == PrepStatus.FINISHED }.errors)
+                restarted.start(retryFailedOnly = true)
+                completeNext("fail then retry")
+                val retried = restarted.state.first { it.status == PrepStatus.FINISHED }
+                assertEquals(1, retried.done)
+                assertEquals(0, retried.failed)
+                assertNull(db.cardDao().byId(failure)?.audioPreparationError)
+                assertNull(db.cardDao().byId(untouched)?.audioSignature)
+                assertTrue(ControlledTtsShadow.clips.tryReceive().isFailure)
+            }
+        } finally {
+            originalScope.cancel()
+            restartedScope.cancel()
+            db.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun cleanupKeepsAudioReferencedByEveryDeckAndAnInFlightPreparationJournal() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val settings = SettingsRepository(context)
+            val store = AudioAssetStore(context)
+            val tts = TtsManager(context) { settings.current() }
+            val imported = File(store.mediaDir, "shared.mp3").apply { writeText("recording") }
+            val answer = File(store.ttsDir, "inactive-deck-answer.wav").apply { writeTestWav() }
+            val journaled = File(store.ttsDir, "journaled.wav").apply { writeTestWav() }
+            val unreferenced = File(store.ttsDir, "unreferenced.wav").apply { writeTestWav() }
+            val interruptedPartial = File(store.ttsDir, "interrupted.wav.part").apply { writeText("partial") }
+            val expectedFreed = unreferenced.length() + interruptedPartial.length()
+            db.importDao().putDeck(DeckEntity(1, "First", 1, null, importedAt = 1))
+            db.importDao().putDeck(DeckEntity(2, "Second", 1, null, importedAt = 2))
+            db.cardDao().insert(card(1, store.relative(imported), "answer").copy(
+                deckId = 1,
+                answerAudioPathsJson = JsonCodec.encodeList(listOf(store.relative(answer)))
+            ))
+            db.cardDao().insert(card(2, store.relative(imported), "another answer").copy(deckId = 2))
+            db.preparationRunDao().put(PreparationRunEntity(
+                1L, PrepStatus.RUNNING.name, false, JsonCodec.encodeList(listOf(store.relative(journaled))), null
+            ))
+
+            val preparer = AudioPreparer(db, store, tts, settings, scope)
+            val bytesBefore = preparer.storageBytes()
+            assertEquals(expectedFreed, preparer.cleanUnreferencedAudio())
+            assertEquals(bytesBefore - expectedFreed, preparer.storageBytes())
+            assertTrue(imported.exists())
+            assertTrue(answer.exists())
+            assertTrue(journaled.exists())
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    private suspend fun CoroutineScope.startTts(tts: TtsManager): TtsState.Ready {
+        ShadowTextToSpeech.addVoice(Voice("test-en", Locale.US, 300, 300, false, emptySet()))
+        val starting = async(start = CoroutineStart.UNDISPATCHED) { tts.ensureReady() }
+        val engine = checkNotNull(ShadowTextToSpeech.getLastTextToSpeechInstance())
+        shadowOf(engine).onInitListener.onInit(TextToSpeech.SUCCESS)
+        return starting.await().getOrThrow()
+    }
+
     private suspend fun nextClip(expected: String): ControlledTtsShadow.Clip =
         ControlledTtsShadow.clips.receive().also { assertEquals(expected, it.text) }
 
@@ -187,14 +335,25 @@ class ControlledTtsShadow : ShadowTextToSpeech() {
         output: File,
         utteranceId: String
     ): Int {
-        clips.trySend(Clip(text.toString()) {
-            output.writeText(text.toString())
-            utteranceProgressListener.onDone(utteranceId)
-        }).getOrThrow()
+        clips.trySend(
+            Clip(
+                text.toString(),
+                complete = {
+                    output.writeTestWav()
+                    utteranceProgressListener.onDone(utteranceId)
+                },
+                failure = { code ->
+                    if (code == null) utteranceProgressListener.onError(utteranceId)
+                    else utteranceProgressListener.onError(utteranceId, code)
+                }
+            )
+        ).getOrThrow()
         return TextToSpeech.SUCCESS
     }
 
-    data class Clip(val text: String, val complete: () -> Unit)
+    data class Clip(val text: String, val complete: () -> Unit, private val failure: (Int?) -> Unit) {
+        fun fail(code: Int? = null) = failure(code)
+    }
 
     companion object {
         val clips = Channel<Clip>(Channel.UNLIMITED)

@@ -48,6 +48,41 @@ class FsrsSchedulerTest {
     )
 
     @Test
+    fun ankiRustReferenceForOverdueAgainGoodGoodHistory() {
+        // FSRS engine pinned by Anki 26.09.4: upstream v6.6.2 inference.rs::test_next_states.
+        // Its 19-weight test preset expands with w19=0 and decay=0.5 in check_and_fill_parameters.
+        val weights = "0.6845422 1.6790825 4.7349424 10.042885 7.4410233 0.64219797 " +
+            "1.071918 0.0025195254 1.432437 0.1544 0.8692766 2.0696752 0.0953 0.2975 " +
+            "2.4691248 0.19542035 3.201072 0.18046261 0.121442534 0 0.5"
+        var current = card()
+        var now = time("2026-03-01T04:00:00Z")
+        for ((days, rating) in listOf(0 to Rating.AGAIN, 1 to Rating.GOOD, 3 to Rating.GOOD, 8 to Rating.GOOD)) {
+            now += days * 86_400_000L
+            val result = FsrsScheduler.schedule(current, rating, now, fsrsWeights = weights, zone = utc)
+            current = current.copy(fsrsState = result.state, fsrsStep = result.step, stability = result.stability,
+                difficulty = result.difficulty, lastReview = result.lastReview, reps = result.reps, due = result.due)
+        }
+        now += 21 * 86_400_000L
+        val good = FsrsScheduler.schedule(current, Rating.GOOD, now, fsrsWeights = weights, zone = utc)
+        assertEquals(31.722992, good.stability!!, 0.0001)
+        assertEquals(7.382128, good.difficulty!!, 0.0001)
+        assertEquals(2, good.state)
+        assertEquals(now + 32 * 86_400_000L, good.due)
+    }
+
+    @Test
+    fun customAndEmptyLearningStepsAreRespected() {
+        val now = time("2024-01-02T10:00:00Z")
+        val first = FsrsScheduler.schedule(card(), Rating.AGAIN, now, zone = utc, learningSteps = "0.5 5")
+        assertEquals(now + 30_000, first.due)
+        val graduate = FsrsScheduler.schedule(card(), Rating.GOOD, now, zone = utc, learningSteps = "")
+        assertEquals(2, graduate.state)
+        val relearn = FsrsScheduler.schedule(card(state = 2, stability = 4.0, difficulty = 5.0,
+            lastReview = now - 86_400_000), Rating.AGAIN, now, zone = utc, relearningSteps = "4")
+        assertEquals(now + 240_000, relearn.due)
+    }
+
+    @Test
     fun newCardGoodThenGoodThenAgainHasDeterministicSchedule() {
         val first = FsrsScheduler.schedule(card(), Rating.GOOD, t0, zone = utc)
         assertEquals(1, first.state)

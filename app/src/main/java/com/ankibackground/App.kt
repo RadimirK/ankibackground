@@ -2,6 +2,8 @@ package com.ankibackground
 
 import android.app.Application
 import android.content.Context
+import com.ankibackground.backup.PortableBackup
+import kotlinx.coroutines.launch
 import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.audio.AudioPreparer
 import com.ankibackground.audio.TtsManager
@@ -30,6 +32,18 @@ class AppGraph(context: Context) {
     val db = AppDatabase.get(appContext)
     val settings = SettingsRepository(appContext)
     val store = AudioAssetStore(appContext)
+    internal val backup = PortableBackup(appContext, db, store, settings)
+
+    init {
+        scope.launch {
+            try {
+                backup.applyPendingSettings()
+            } catch (e: java.io.IOException) {
+                android.util.Log.w("AnkiBackground", "Restored preferences are pending", e)
+            }
+        }
+    }
+
     val tts = TtsManager(appContext) { settings.current() }
     val preparer = AudioPreparer(db, store, tts, settings, scope)
     val importer = ApkgImporter(appContext, db, store, scope)

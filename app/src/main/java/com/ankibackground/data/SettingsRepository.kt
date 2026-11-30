@@ -15,6 +15,7 @@ private val Context.dataStore by preferencesDataStore(name = "settings")
 
 const val MAX_DAILY_NEW_LIMIT = 500
 
+@kotlinx.serialization.Serializable
 data class AppSettings(
     val dailyNewLimit: Int = 20,
     val playExamples: Boolean = true,
@@ -22,7 +23,8 @@ data class AppSettings(
     val ttsRate: Float = 1.0f,
     val sideButtonsEnabled: Boolean = false,
     val volumePercent: Int = 70,
-    val volumeKeys: VolumeKeyBindings = VolumeKeyBindings()
+    val volumeKeys: VolumeKeyBindings = VolumeKeyBindings(),
+    val fourRatingsEnabled: Boolean = false
 )
 
 class SettingsRepository(private val context: Context) {
@@ -33,6 +35,7 @@ class SettingsRepository(private val context: Context) {
         val ttsRate = floatPreferencesKey("tts_rate")
         val sideButtonsEnabled = booleanPreferencesKey("side_buttons_enabled")
         val volumePercent = intPreferencesKey("volume_percent")
+        val fourRatingsEnabled = booleanPreferencesKey("four_ratings_enabled")
         val volumeKeys = VolumeKeyGesture.entries.associateWith { gesture ->
             stringPreferencesKey("volume_key_${gesture.name.lowercase()}")
         }
@@ -55,11 +58,25 @@ class SettingsRepository(private val context: Context) {
                 downPress = binding(VolumeKeyGesture.DOWN_PRESS),
                 upHold = binding(VolumeKeyGesture.UP_HOLD),
                 downHold = binding(VolumeKeyGesture.DOWN_HOLD)
-            )
+            ),
+            fourRatingsEnabled = prefs[Keys.fourRatingsEnabled] ?: false
         )
     }
 
     suspend fun current(): AppSettings = settings.first()
+
+    suspend fun restore(value: AppSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.dailyNewLimit] = value.dailyNewLimit.coerceIn(0, MAX_DAILY_NEW_LIMIT)
+            prefs[Keys.playExamples] = value.playExamples
+            prefs[Keys.ttsVoice] = value.ttsVoice
+            prefs[Keys.ttsRate] = value.ttsRate.coerceIn(0.5f, 2f)
+            prefs[Keys.sideButtonsEnabled] = value.sideButtonsEnabled
+            prefs[Keys.volumePercent] = value.volumePercent.coerceIn(0, 100)
+            prefs[Keys.fourRatingsEnabled] = value.fourRatingsEnabled
+            VolumeKeyGesture.entries.forEach { prefs[Keys.volumeKeys.getValue(it)] = value.volumeKeys[it].name }
+        }
+    }
 
     suspend fun setDailyNewLimit(value: Int) {
         context.dataStore.edit { it[Keys.dailyNewLimit] = value.coerceIn(0, MAX_DAILY_NEW_LIMIT) }
@@ -87,5 +104,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setVolumeKeyAction(gesture: VolumeKeyGesture, action: VolumeKeyAction) {
         context.dataStore.edit { it[Keys.volumeKeys.getValue(gesture)] = action.name }
+    }
+
+    suspend fun setFourRatingsEnabled(value: Boolean) {
+        context.dataStore.edit { it[Keys.fourRatingsEnabled] = value }
     }
 }

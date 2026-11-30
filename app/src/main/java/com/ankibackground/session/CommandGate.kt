@@ -1,14 +1,10 @@
 package com.ankibackground.session
 
-/**
- * Pure admission checks for commands that carry the presentation id they were created for.
- *
- * A command is accepted only while the session is on the expected side and the id still matches
- * the currently presented card. Once a grade advances the session, every retry of the previous
- * command (notification tap, delayed PendingIntent, duplicate headset event) is rejected here and
- * cannot create a second review. Kept Android-free so the rule is unit tested.
- */
+/** A control ID identifies a particular presentation and phase, including pause/resume cycles. */
 internal object CommandGate {
+    fun acceptsControl(controlId: String?, snapshot: SessionSnapshot): Boolean =
+        controlId != null && controlId == snapshot.controlId
+
     fun acceptsReveal(presentationId: String?, snapshot: SessionSnapshot): Boolean =
         snapshot.active &&
             snapshot.phase == Phase.QUESTION &&

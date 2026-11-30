@@ -1,19 +1,21 @@
 package com.ankibackground.data
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
-private const val AUDIO_READY = "(audioSignature = '$RECORDED_AUDIO_SIGNATURE' OR audioSignature = :signature)"
+private const val AUDIO_READY = "(audioSignature = '$RECORDED_AUDIO_SIGNATURE' OR " +
+    "audioSignature = :signature OR (:signature = '$CACHED_AUDIO_SIGNATURE' AND audioSignature IS NOT NULL))"
 private const val DECK_ORDER = "ORDER BY MAX(importedAt, selectedAt) DESC, id"
 private const val ACTIVE_DECK = "deckId = COALESCE((SELECT id FROM decks $DECK_ORDER LIMIT 1), deckId)"
 private const val LEARNING = "fsrsState IN (1, 3)"
-private const val DUE_NOW = "(fsrsState != 0 AND due < :nextDayStart AND " +
+private const val DUE_NOW = "(suspended = 0 AND fsrsState != 0 AND due < :nextDayStart AND " +
     "(due <= :now OR fsrsState = 2 OR lastReview < :dayStart))"
-private const val LEARN_AHEAD = "($LEARNING AND due <= :learnAheadLimit AND due < :nextDayStart)"
+private const val LEARN_AHEAD = "(suspended = 0 AND $LEARNING AND due <= :learnAheadLimit AND due < :nextDayStart)"
 private const val STUDY_DUE = "($DUE_NOW OR $LEARN_AHEAD)"
 // First grades written by earlier versions carried a midnight-based date label.
 private const val INTRODUCED_TODAY = "(id IN (SELECT cardId FROM reviews WHERE wasNew " +
@@ -30,13 +32,47 @@ data class StudyCounts(
     val preparedNew: Int
 )
 
+data class AudioStudyCandidate(
+    @Embedded val card: CardEntity,
+    val dueNow: Boolean,
+    val learnAhead: Boolean
+)
+
 @Dao
 interface CardDao {
+    @Query("SELECT * FROM cards WHERE id > :after ORDER BY id LIMIT 256")
+    suspend fun backupBatch(after: Long): List<CardEntity>
+
+    @Query("SELECT * FROM decks $DECK_ORDER LIMIT 1")
+    suspend fun queueDeck(): DeckEntity?
+
+    @Query("SELECT wasNew FROM reviews JOIN cards ON cards.id = reviews.cardId WHERE $ACTIVE_DECK ORDER BY ratedAt DESC, reviews.rowid DESC LIMIT 1")
+    suspend fun lastGradeWasNew(): Boolean?
+
     @Query("SELECT * FROM cards ORDER BY sortIndex, id")
     suspend fun all(): List<CardEntity>
 
     @Query("SELECT * FROM cards WHERE $ACTIVE_DECK ORDER BY sortIndex, id")
     suspend fun allForActiveDeck(): List<CardEntity>
+
+    @Query("SELECT * FROM cards WHERE deckId = :deckId ORDER BY sortIndex, id")
+    suspend fun allForDeck(deckId: Long): List<CardEntity>
+
+    @Query(
+        "SELECT *, $DUE_NOW AS dueNow, $LEARN_AHEAD AS learnAhead " +
+            "FROM cards WHERE deckId = :deckId ORDER BY sortIndex, id"
+    )
+    suspend fun preparationCandidates(
+        deckId: Long, now: Long, dayStart: Long, nextDayStart: Long, learnAheadLimit: Long
+    ): List<AudioStudyCandidate>
+
+    @Query(
+        "SELECT *, $DUE_NOW AS dueNow, $LEARN_AHEAD AS learnAhead FROM cards " +
+            "WHERE (deckId = :deckId OR (:deckId IS NULL AND $ACTIVE_DECK)) AND $AUDIO_READY"
+    )
+    fun observeAudioCandidates(
+        deckId: Long?, now: Long, dayStart: Long, nextDayStart: Long, learnAheadLimit: Long, signature: String?
+    ): Flow<List<AudioStudyCandidate>>
 
     @Query("SELECT sourceLanguage FROM cards WHERE deckId = :deckId ORDER BY sortIndex, id LIMIT 1")
     fun observeSourceLanguageForDeck(deckId: Long): Flow<String?>
@@ -47,32 +83,41 @@ interface CardDao {
     @Query("SELECT * FROM cards WHERE sourceKey = :sourceKey")
     suspend fun bySourceKey(sourceKey: String): CardEntity?
 
-    @Query(
-        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND $DUE_NOW " +
-            "ORDER BY CASE WHEN $LEARNING AND due <= :now THEN 0 ELSE 1 END, due, sortIndex, id LIMIT 1"
-    )
-    suspend fun nextPreparedDue(now: Long, dayStart: Long, nextDayStart: Long, signature: String?): CardEntity?
+    @Query("SELECT MIN(due) FROM cards WHERE deckId = :deckId AND fsrsState != 0 AND NOT suspended AND due > :now")
+    fun observeNextRepeat(deckId: Long, now: Long): Flow<Long?>
+
+    @Query("SELECT MIN(due) FROM cards WHERE deckId = :deckId AND fsrsState != 0 AND NOT suspended AND due > :now")
+    suspend fun nextRepeat(deckId: Long, now: Long): Long?
 
     @Query(
-        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND fsrsState = 0 " +
-            "ORDER BY sortIndex, id LIMIT 1"
+        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND $DUE_NOW " +
+            "ORDER BY CASE WHEN $LEARNING AND due <= :now THEN 0 ELSE 1 END, due, sortIndex, id LIMIT 1 OFFSET :offset"
     )
-    suspend fun nextPreparedNew(signature: String?): CardEntity?
+    suspend fun nextPreparedDue(
+        now: Long, dayStart: Long, nextDayStart: Long, signature: String?, offset: Int = 0
+    ): CardEntity?
+
+    @Query(
+        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND suspended = 0 AND fsrsState = 0 " +
+            "ORDER BY sortIndex, id LIMIT 1 OFFSET :offset"
+    )
+    suspend fun nextPreparedNew(signature: String?, offset: Int = 0): CardEntity?
 
     @Query(
         "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND $LEARN_AHEAD " +
-            "ORDER BY id = :justReviewedId, due, sortIndex, id LIMIT 1"
+            "ORDER BY id = :justReviewedId, due, sortIndex, id LIMIT 1 OFFSET :offset"
     )
     suspend fun nextPreparedLearning(
         learnAheadLimit: Long,
         nextDayStart: Long,
         signature: String?,
-        justReviewedId: Long?
+        justReviewedId: Long?,
+        offset: Int = 0
     ): CardEntity?
 
     @Query(
         "SELECT EXISTS(SELECT 1 FROM cards WHERE $ACTIVE_DECK " +
-            "AND ($STUDY_DUE OR (:allowNew AND fsrsState = 0)))"
+            "AND ($STUDY_DUE OR (:allowNew AND suspended = 0 AND fsrsState = 0)))"
     )
     suspend fun hasEligibleCards(
         now: Long,
@@ -91,19 +136,19 @@ interface CardDao {
     @Query("SELECT COUNT(*) FROM cards WHERE deckId = :deckId")
     suspend fun countForDeck(deckId: Long): Int
 
-    @Query("SELECT COUNT(*) FROM cards WHERE $ACTIVE_DECK AND fsrsState = 0")
+    @Query("SELECT COUNT(*) FROM cards WHERE $ACTIVE_DECK AND suspended = 0 AND fsrsState = 0")
     suspend fun newCount(): Int
 
     @Query(
         """
         SELECT COUNT(*) AS total,
             COUNT(CASE WHEN $STUDY_DUE THEN 1 END) AS due,
-            COUNT(CASE WHEN fsrsState = 0 THEN 1 END) AS newCards,
+            COUNT(CASE WHEN suspended = 0 AND fsrsState = 0 THEN 1 END) AS newCards,
             COUNT(CASE WHEN $INTRODUCED_TODAY THEN 1 END) AS introducedToday,
             COUNT(CASE WHEN $AUDIO_READY THEN 1 END) AS prepared,
             COUNT(CASE WHEN $AUDIO_READY AND $STUDY_DUE THEN 1 END)
                 AS preparedDue,
-            COUNT(CASE WHEN $AUDIO_READY AND fsrsState = 0 THEN 1 END)
+            COUNT(CASE WHEN $AUDIO_READY AND suspended = 0 AND fsrsState = 0 THEN 1 END)
                 AS preparedNew
         FROM cards
         WHERE deckId = :deckId OR (:deckId IS NULL AND $ACTIVE_DECK)
@@ -146,13 +191,32 @@ interface CardDao {
         updatedAt: Long
     )
 
+    @Query(
+        "UPDATE cards SET fsrsState = :state, fsrsStep = :step, stability = :stability, " +
+            "difficulty = :difficulty, due = :due, lastReview = :lastReview, reps = :reps, " +
+            "lapses = :lapses, introducedOn = :introducedOn, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun restoreSchedule(
+        id: Long,
+        state: Int,
+        step: Int?,
+        stability: Double?,
+        difficulty: Double?,
+        due: Long,
+        lastReview: Long?,
+        reps: Int,
+        lapses: Int,
+        introducedOn: String?,
+        updatedAt: Long
+    )
+
     @Query("UPDATE cards SET introducedOn = :day WHERE id = :id AND introducedOn IS NULL")
     suspend fun markIntroduced(id: Long, day: String)
 
     @Query(
         "UPDATE cards SET wordTtsPath = :wordTtsPath, exampleTtsPath = :exampleTtsPath, " +
             "answerAudioPathsJson = :answerPathsJson, audioSignature = :signature, " +
-            "audioPreparedAt = :preparedAt WHERE id = :id"
+            "audioPreparedAt = :preparedAt, audioPreparationError = NULL WHERE id = :id"
     )
     suspend fun updateAudio(
         id: Long,
@@ -163,6 +227,9 @@ interface CardDao {
         preparedAt: Long
     )
 
+    @Query("UPDATE cards SET audioPreparationError = :message WHERE id = :id")
+    suspend fun updateAudioPreparationError(id: Long, message: String?)
+
     @Query(
         "UPDATE cards SET answerAudioPathsJson = NULL, audioSignature = NULL, audioPreparedAt = NULL " +
             "WHERE audioSignature IS NULL OR audioSignature != '$RECORDED_AUDIO_SIGNATURE'"
@@ -172,11 +239,20 @@ interface CardDao {
 
 @Dao
 interface ReviewDao {
+    @Query("SELECT * FROM reviews WHERE rowid > :after ORDER BY rowid LIMIT 256")
+    suspend fun backupBatch(after: Long): List<ReviewEntity>
+
+    @Query("SELECT rowid FROM reviews WHERE presentationId = :id")
+    suspend fun backupRowId(id: String): Long
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(review: ReviewEntity): Long
 
     @Query("SELECT * FROM reviews WHERE presentationId = :presentationId")
     suspend fun byPresentation(presentationId: String): ReviewEntity?
+
+    @Query("DELETE FROM reviews WHERE presentationId = :presentationId")
+    suspend fun delete(presentationId: String)
 
     @Query("SELECT COUNT(*) FROM reviews WHERE ratedAt >= :from AND ratedAt < :to")
     suspend fun countBetween(from: Long, to: Long): Int
@@ -199,6 +275,15 @@ interface SessionDao {
 
 @Dao
 interface ImportDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveRestoredSettings(pending: PendingRestoreSettings)
+
+    @Query("SELECT * FROM pending_restore_settings WHERE id = 1")
+    suspend fun pendingSettings(): PendingRestoreSettings?
+
+    @Query("DELETE FROM pending_restore_settings WHERE id = 1")
+    suspend fun appliedSettings()
+
     @Query("SELECT * FROM import_state WHERE id = 1")
     suspend fun get(): ImportStateEntity?
 
@@ -220,6 +305,9 @@ interface ImportDao {
     @Query("SELECT * FROM decks $DECK_ORDER")
     fun observeDecks(): Flow<List<DeckEntity>>
 
+    @Query("SELECT * FROM decks $DECK_ORDER")
+    suspend fun allDecks(): List<DeckEntity>
+
     @Query(
         "UPDATE decks SET selectedAt = MAX(:selectedAt, " +
             "(SELECT MAX(MAX(importedAt, selectedAt)) FROM decks) + 1) WHERE id = :deckId"
@@ -229,6 +317,9 @@ interface ImportDao {
     @Query("UPDATE decks SET dailyNewLimit = :dailyNewLimit, desiredRetentionPercent = :desiredRetentionPercent WHERE id = :deckId")
     suspend fun setStudySettings(deckId: Long, dailyNewLimit: Int?, desiredRetentionPercent: Int)
 
+    @Query("UPDATE decks SET learningSteps = :learning, relearningSteps = :relearning, learnAheadMinutes = :ahead, newCardOrder = :orderName WHERE id = :id")
+    suspend fun setQueueOptions(id: Long, learning: String, relearning: String, ahead: Int, orderName: String)
+
     @Query("UPDATE decks SET fsrsWeights = :fsrsWeights WHERE id = :deckId")
     suspend fun setFsrsWeights(deckId: Long, fsrsWeights: String?)
 
@@ -237,4 +328,16 @@ interface ImportDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putDeck(deck: DeckEntity)
+}
+
+@Dao
+interface PreparationRunDao {
+    @Query("SELECT * FROM preparation_runs WHERE deckId = :deckId")
+    suspend fun get(deckId: Long): PreparationRunEntity?
+
+    @Query("SELECT * FROM preparation_runs")
+    suspend fun all(): List<PreparationRunEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(run: PreparationRunEntity)
 }

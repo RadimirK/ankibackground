@@ -6,6 +6,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import com.ankibackground.data.AppSettings
+import com.ankibackground.data.CACHED_AUDIO_SIGNATURE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -167,7 +168,7 @@ class TtsManager(
     }
 
     internal fun studyAudioSignature(state: TtsState, settings: AppSettings): String? {
-        val ready = state as? TtsState.Ready ?: return null
+        val ready = state as? TtsState.Ready ?: return CACHED_AUDIO_SIGNATURE
         val expected = selectedEnglishVoice(ready.englishVoices, settings.ttsVoice)
         // The preference changes before the engine finishes selecting the new voice.
         if (expected.name != ready.englishVoice.name) return null
@@ -188,6 +189,7 @@ class TtsManager(
     ): Result<Unit> {
         if (text.isBlank()) return Result.success(Unit)
         return engineMutex.withLock {
+            if (output.isValidWav()) return@withLock Result.success(Unit)
             val ready = ensureReadyLocked().getOrElse { return@withLock Result.failure(it) }
             val defaultVoice = when (language.language) {
                 "en" -> ready.englishVoice
@@ -200,7 +202,6 @@ class TtsManager(
                         "in Android Settings → Text-to-speech output."
                 )
             )
-            if (output.isFile && output.length() > 0L) return@withLock Result.success(Unit)
             output.parentFile?.mkdirs()
 
             withContext(Dispatchers.Main.immediate) {
@@ -240,7 +241,7 @@ class TtsManager(
                         )
                     }
                     if (outcome.isFailure) return@withContext outcome
-                    if (partial.length() == 0L || !partial.renameTo(output)) {
+                    if (!partial.isValidWav() || !partial.renameTo(output)) {
                         return@withContext Result.failure(
                             IllegalStateException("Could not save synthesized audio")
                         )

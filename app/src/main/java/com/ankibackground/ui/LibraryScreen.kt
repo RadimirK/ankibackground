@@ -62,7 +62,8 @@ import com.ankibackground.data.DeckEntity
 fun LibraryScreen(
     viewModel: AppViewModel,
     onStartSession: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenSessionResult: () -> Unit
 ) {
     val library by viewModel.library.collectAsStateWithLifecycle()
     val decks by viewModel.decks.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -97,7 +98,8 @@ fun LibraryScreen(
                 item {
                     DeckCard(
                         library = library,
-                        onStartSession = onStartSession
+                        onStartSession = onStartSession,
+                        onOpenSessionResult = onOpenSessionResult
                     )
                 }
                 if (decks.size > 1) {
@@ -113,7 +115,8 @@ fun LibraryScreen(
                     StatsRow(library)
                 }
                 if (!library.audioReady || prepProgress.status.working ||
-                    prepProgress.status == PrepStatus.PAUSED || prepProgress.errors.isNotEmpty()
+                    prepProgress.status == PrepStatus.PAUSED || prepProgress.errors.isNotEmpty() ||
+                    prepProgress.message != null
                 ) {
                     item {
                         AudioPreparationCard(
@@ -122,6 +125,7 @@ fun LibraryScreen(
                             checkingVoices = voiceCheckStatus == VoiceCheckStatus.Checking,
                             onPrepare = viewModel::prepareAudio,
                             onPause = viewModel::pauseAudioPreparation,
+                            onRetryFailed = viewModel::retryFailedAudio,
                             onRefreshTts = viewModel::refreshTts
                         )
                     }
@@ -164,7 +168,7 @@ internal fun DeckSelector(
 }
 
 @Composable
-private fun DeckCard(library: LibraryUi, onStartSession: () -> Unit) {
+private fun DeckCard(library: LibraryUi, onStartSession: () -> Unit, onOpenSessionResult: () -> Unit) {
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
@@ -204,6 +208,14 @@ private fun DeckCard(library: LibraryUi, onStartSession: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            if (!library.sessionActive && library.remaining == 0) {
+                library.nextRepeatAt?.let { Text(nextRepeatLabel(it), style = MaterialTheme.typography.bodySmall) }
+            }
+            if (library.sessionResultAvailable) {
+                OutlinedButton(onClick = onOpenSessionResult, modifier = Modifier.fillMaxWidth()) {
+                    Text("View last session")
+                }
             }
         }
     }
@@ -268,6 +280,7 @@ private fun AudioPreparationCard(
     checkingVoices: Boolean,
     onPrepare: () -> Unit,
     onPause: () -> Unit,
+    onRetryFailed: () -> Unit,
     onRefreshTts: () -> Unit
 ) {
     ElevatedCard(Modifier.fillMaxWidth()) {
@@ -311,7 +324,7 @@ private fun AudioPreparationCard(
                     }
                 }
             }
-            AudioPreparationControls(prep, library, onPrepare, onPause)
+            AudioPreparationControls(prep, library, onPrepare, onPause, onRetryFailed)
         }
     }
 }

@@ -6,6 +6,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 const val RECORDED_AUDIO_SIGNATURE = "recorded-v1"
+internal const val CACHED_AUDIO_SIGNATURE = "use-cached-audio"
 const val DEFAULT_DESIRED_RETENTION_PERCENT = 90
 
 /**
@@ -22,6 +23,7 @@ const val DEFAULT_DESIRED_RETENTION_PERCENT = 90
         Index(value = ["introducedOn"])
     ]
 )
+@kotlinx.serialization.Serializable
 data class CardEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val deckId: Long = 0L,
@@ -55,12 +57,15 @@ data class CardEntity(
     val introducedOn: String? = null,
     val updatedAt: Long = 0L,
     val explanationAudioPath: String? = null,
-    @ColumnInfo(defaultValue = "'de'") val sourceLanguage: String = "de"
+    @ColumnInfo(defaultValue = "'de'") val sourceLanguage: String = "de",
+    @ColumnInfo(defaultValue = "0") val suspended: Boolean = false,
+    @ColumnInfo(defaultValue = "NULL") val audioPreparationError: String? = null
 ) {
     val isNew: Boolean get() = fsrsState == 0
 }
 
 @Entity(tableName = "decks")
+@kotlinx.serialization.Serializable
 data class DeckEntity(
     @PrimaryKey val id: Long,
     val name: String,
@@ -72,7 +77,11 @@ data class DeckEntity(
     @ColumnInfo(defaultValue = "$DEFAULT_DESIRED_RETENTION_PERCENT")
     val desiredRetentionPercent: Int = DEFAULT_DESIRED_RETENTION_PERCENT,
     val fsrsWeights: String? = null,
-    val playbackOrder: String? = null
+    val playbackOrder: String? = null,
+    val learningSteps: String? = null,
+    val relearningSteps: String? = null,
+    @ColumnInfo(defaultValue = "20") val learnAheadMinutes: Int = 20,
+    @ColumnInfo(defaultValue = "'REVIEWS_FIRST'") val newCardOrder: String = "REVIEWS_FIRST"
 )
 
 /**
@@ -83,6 +92,7 @@ data class DeckEntity(
     tableName = "reviews",
     indices = [Index(value = ["cardId"]), Index(value = ["ratedAt"]), Index(value = ["studyDay"])]
 )
+@kotlinx.serialization.Serializable
 data class ReviewEntity(
     @PrimaryKey val presentationId: String,
     val cardId: Long,
@@ -99,7 +109,8 @@ data class ReviewEntity(
     val difficultyBefore: Double?,
     val difficultyAfter: Double?,
     val dueBefore: Long,
-    val dueAfter: Long
+    val dueAfter: Long,
+    val scheduleBeforeJson: String? = null
 )
 
 @Entity(tableName = "session_state")
@@ -116,7 +127,10 @@ data class SessionStateEntity(
     val reviewedCount: Int = 0,
     val goodCount: Int = 0,
     val againCount: Int = 0,
-    val deckId: Long = 0L
+    val deckId: Long = 0L,
+    val undoPresentationId: String? = null,
+    @ColumnInfo(defaultValue = "0") val hardCount: Int = 0,
+    @ColumnInfo(defaultValue = "0") val easyCount: Int = 0
 )
 
 @Entity(tableName = "import_state")
@@ -130,3 +144,18 @@ data class ImportStateEntity(
 )
 
 enum class Side { QUESTION, ANSWER }
+
+@Entity(tableName = "preparation_runs")
+data class PreparationRunEntity(
+    @PrimaryKey val deckId: Long,
+    val status: String,
+    val retryFailedOnly: Boolean,
+    val protectedPathsJson: String,
+    val message: String?
+)
+
+@Entity(tableName = "pending_restore_settings")
+data class PendingRestoreSettings(
+    @PrimaryKey val id: Int = 1,
+    val settingsJson: String
+)

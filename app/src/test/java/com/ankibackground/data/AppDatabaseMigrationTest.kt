@@ -21,6 +21,39 @@ import java.time.LocalDate
 @Config(sdk = [34], application = Application::class)
 class AppDatabaseMigrationTest {
     @Test
+    fun upgradeFromReleasedVersionPreservesCustomDeckSettings() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "upgrade-from-105.db"
+        val schema = checkNotNull(javaClass.getResourceAsStream("/com.ankibackground.data.AppDatabase/3.json"))
+            .bufferedReader().use { JSONObject(it.readText()).getJSONObject("database") }
+        context.deleteDatabase(name)
+        try {
+            context.openOrCreateDatabase(name, 0, null).use { legacy ->
+                createLegacySchema(legacy, schema)
+                legacy.execSQL(
+                    "INSERT INTO decks (id,name,cardCount,importedAt,selectedAt,dailyNewLimit,desiredRetentionPercent,fsrsWeights,playbackOrder) " +
+                        "VALUES (7,'German',0,12,16,8,88,'weights','custom order')"
+                )
+                legacy.version = 3
+            }
+            val db = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_3_4).build()
+            try {
+                val deck = requireNotNull(db.importDao().getActiveDeck())
+                assertEquals(8, deck.dailyNewLimit)
+                assertEquals(88, deck.desiredRetentionPercent)
+                assertEquals("weights", deck.fsrsWeights)
+                assertEquals("custom order", deck.playbackOrder)
+                assertEquals(20, deck.learnAheadMinutes)
+                assertEquals("REVIEWS_FIRST", deck.newCardOrder)
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun migrationPreservesSchedulingAndPreparedAudio() = runBlocking {
         val context = RuntimeEnvironment.getApplication()
         val databaseName = "migration-test.db"
@@ -54,7 +87,7 @@ class AppDatabaseMigrationTest {
             }
 
             val db = Room.databaseBuilder(context, AppDatabase::class.java, databaseName)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
             try {
                 val cards = db.cardDao()
@@ -99,7 +132,7 @@ class AppDatabaseMigrationTest {
                 legacy.version = 2
             }
             val db = Room.databaseBuilder(context, AppDatabase::class.java, databaseName)
-                .addMigrations(MIGRATION_2_3)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                 .build()
             try {
                 val decks = db.importDao()

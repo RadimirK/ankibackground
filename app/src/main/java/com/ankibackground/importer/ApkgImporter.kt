@@ -1,24 +1,27 @@
 package com.ankibackground.importer
 
 import android.content.Context
-import android.database.Cursor
-import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteFullException
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.text.format.Formatter
 import androidx.room.withTransaction
 import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.audio.hasSameAudioInputs
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
-import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ImportStateEntity
 import com.ankibackground.data.JsonCodec
-import com.ankibackground.data.MAX_DAILY_NEW_LIMIT
 import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,8 +29,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
 import java.util.zip.ZipFile
 
 data class ImportProgress(
@@ -41,14 +45,16 @@ data class ImportResult(
     val cards: Int,
     val inserted: Int,
     val updated: Int,
-    val deckName: String
+    val deckName: String,
+    val deckCount: Int = 1
 )
 
 class ApkgImporter(
     private val context: Context,
     private val db: AppDatabase,
     private val store: AudioAssetStore,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val usableSpace: (File) -> Long = { it.usableSpace }
 ) {
     private val _state = MutableStateFlow(ImportProgress())
     val state: StateFlow<ImportProgress> = _state.asStateFlow()
@@ -63,238 +69,335 @@ class ApkgImporter(
     private suspend fun runImport(uri: Uri) {
         try {
             val result = import(uri, null)
+            val deckSummary = if (result.deckCount > 1) " across ${result.deckCount} decks" else ""
             _state.value = ImportProgress(
                 running = false,
-                message = "Imported ${result.cards} cards (${result.inserted} new, ${result.updated} updated)."
+                message = "Imported ${result.cards} cards$deckSummary (${result.inserted} new, ${result.updated} updated)."
             )
-        } catch (t: Throwable) {
+        } catch (cancelled: CancellationException) {
+            _state.value = ImportProgress(message = "Import cancelled.")
+            throw cancelled
+        } catch (failure: Exception) {
             _state.value = ImportProgress(
                 running = false,
-                message = "Import failed: ${t.message ?: t::class.java.simpleName}",
-                error = t.message ?: t::class.java.simpleName
+                message = "Import failed: ${failure.message ?: failure::class.java.simpleName}",
+                error = failure.message ?: failure::class.java.simpleName
             )
         }
     }
 
     suspend fun import(uri: Uri, displayName: String?): ImportResult = withContext(Dispatchers.IO) {
-        val startedAt = System.currentTimeMillis()
+        store.withExclusiveAccess { importLocked(uri, displayName) }
+    }
+
+    private suspend fun importLocked(uri: Uri, displayName: String?): ImportResult {
+        val scope = currentCoroutineContext()
         val (providerName, archiveSize) = archiveMetadata(uri)
         val archiveName = displayName ?: providerName ?: "deck.apkg"
-        db.importDao().put(
-            ImportStateEntity(
-                status = "RUNNING",
-                archiveName = archiveName,
-                message = "Reading archive…",
-                updatedAt = startedAt
-            )
-        )
-        _state.value = ImportProgress(running = true, message = "Reading archive…")
-
-        val tempArchive = File.createTempFile("import-", ".apkg", context.cacheDir)
-        var tempDb: File? = null
+        val newMedia = mutableSetOf<File>()
+        var scratch: File? = null
+        var committed = false
         try {
+            db.importDao().put(
+                ImportStateEntity(
+                    status = "RUNNING",
+                    archiveName = archiveName,
+                    message = "Reading archive…",
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            _state.value = ImportProgress(running = true, message = "Reading archive…")
+            check(db.sessionDao().get()?.active != true) { "Finish the current session before importing a deck." }
+
+            val cacheDir = context.cacheDir
+            // A process exit can interrupt cleanup of a previous import.
+            cacheDir.listFiles()?.filter { it.isDirectory && it.name.startsWith(SCRATCH_PREFIX) }
+                ?.forEach { it.deleteRecursively() }
+            requireSpace(cacheDir, archiveSize ?: 0L)
+            val staging = Files.createTempDirectory(cacheDir.toPath(), SCRATCH_PREFIX).toFile()
+            scratch = staging
+            val archive = File(staging, "archive.apkg")
             context.contentResolver.openInputStream(uri)?.use { input ->
-                copyArchive(input, tempArchive, archiveSize)
+                copyFile(input, archive, archiveSize) { copied ->
+                    scope.ensureActive()
+                    reportCopy(copied, archiveSize)
+                }
             } ?: error("Could not open the selected file")
 
-            val result = ZipFile(tempArchive).use { zip ->
+            val (collection, prepared) = ZipFile(archive).use { zip ->
+                check(zip.getEntry("collection.anki21b") == null) {
+                    "Export this deck from Anki with Support older Anki versions enabled, then import it again."
+                }
                 val collectionEntry = zip.getEntry("collection.anki21")
                     ?: zip.getEntry("collection.anki2")
-                    ?: error("The archive does not contain collection.anki21 or collection.anki2")
+                    ?: error("The archive does not contain an Anki card database.")
                 _state.value = ImportProgress(running = true, message = "Reading card database…")
-                tempDb = File.createTempFile("collection-", ".sqlite", context.cacheDir)
+                val collectionFile = File(staging, "collection.sqlite")
                 zip.getInputStream(collectionEntry).use { input ->
-                    FileOutputStream(tempDb).use { output -> input.copyTo(output) }
+                    copyFile(input, collectionFile, collectionEntry.size.takeIf { it >= 0 }) { scope.ensureActive() }
                 }
 
-                val (rows, deckInfo) = readCollection(tempDb)
-                val total = rows.size
+                val collection = readAnkiCollection(collectionFile) { scope.ensureActive() }
+                collectionFile.delete()
                 val mediaMap = readMediaMap(zip)
-
-                val prepared = mutableListOf<PreparedCard>()
                 val extractedMedia = mutableMapOf<String, String?>()
                 fun extractMedia(name: String?): String? {
-                    if (name == null) return null
-                    val entry = mediaMap[name] ?: return null
+                    val entry = name?.let(mediaMap::get)?.let(zip::getEntry) ?: return null
                     if (name !in extractedMedia) {
-                        extractedMedia[name] = store.storeFromZip(zip, entry, name)
+                        requireSpace(store.mediaDir, entry.size.coerceAtLeast(0L))
+                        extractedMedia[name] = store.storeFromZip(zip, entry.name, name) { newMedia.add(it) }
                     }
                     return extractedMedia[name]
                 }
 
-                for ((index, row) in rows.withIndex()) {
-                    prepared += PreparedCard(
-                        row = row,
-                        wordAudioPath = extractMedia(row.fields.wordAudio),
-                        exampleAudioPath = extractMedia(row.fields.exampleAudio),
-                        explanationAudioPath = extractMedia(row.fields.explanationAudio)
-                    )
-                    if (index % 25 == 0 || index == total - 1) {
-                        reportCards("Extracting cards and audio", index + 1, total)
-                    }
-                }
-
-                var inserted = 0
-                var updated = 0
-                val now = System.currentTimeMillis()
-                reportCards("Saving cards", 0, total)
-                db.withTransaction {
-                    check(db.sessionDao().get()?.active != true) {
-                        "Finish the current session before importing a deck."
-                    }
-                    for ((index, p) in prepared.withIndex()) {
-                        val fields = p.row.fields
-                        val definitionsJson = JsonCodec.encodeList(fields.definitions)
-                        val formsJson = JsonCodec.encodeList(fields.forms)
-                        val sourceKey = "${p.row.guid}:${p.row.ord}"
-                        val existing = db.cardDao().bySourceKey(sourceKey)
-
-                        val base = existing ?: CardEntity(
-                            sourceKey = sourceKey,
-                            noteId = p.row.noteId,
-                            ankiCardId = p.row.cardId,
-                            guid = p.row.guid,
-                            sortIndex = fields.sortIndex,
-                            word = fields.word,
-                            front = fields.front,
-                            formsJson = formsJson,
-                            definitionsJson = definitionsJson,
-                            example = fields.example,
-                            translation = fields.translation,
-                            sourceLanguage = fields.sourceLanguage
-                        )
-                        // Keep the existing recording when a declared asset is missing from the
-                        // archive. Removing the sound tag explicitly clears the recording.
-                        val previousAudio = existing?.takeIf { it.sourceLanguage == fields.sourceLanguage }
-                        val imported = base.copy(
-                            deckId = deckInfo.id,
-                            sourceKey = sourceKey,
-                            noteId = p.row.noteId,
-                            ankiCardId = p.row.cardId,
-                            guid = p.row.guid,
-                            sortIndex = fields.sortIndex,
-                            word = fields.word,
-                            front = fields.front,
-                            formsJson = formsJson,
-                            definitionsJson = definitionsJson,
-                            example = fields.example,
-                            translation = fields.translation,
-                            sourceLanguage = fields.sourceLanguage,
-                            wordAudioPath = recordingPath(
-                                fields.wordAudio, p.wordAudioPath, previousAudio?.wordAudioPath
-                            ),
-                            exampleAudioPath = recordingPath(
-                                fields.exampleAudio, p.exampleAudioPath, previousAudio?.exampleAudioPath
-                            ),
-                            explanationAudioPath = recordingPath(
-                                fields.explanationAudio, p.explanationAudioPath, previousAudio?.explanationAudioPath
-                            ),
-                            updatedAt = now
-                        )
-                        val recordedReady = imported.explanationAudioPath != null &&
-                            (imported.wordAudioPath != null || imported.exampleAudioPath != null)
-                        val wasRecordedReady = base.audioSignature == RECORDED_AUDIO_SIGNATURE
-                        val audioInputsChanged = existing != null && !imported.hasSameAudioInputs(existing)
-                        val entity = if (recordedReady != wasRecordedReady || audioInputsChanged) {
-                            imported.copy(
-                                wordTtsPath = null,
-                                exampleTtsPath = null,
-                                answerAudioPathsJson = null,
-                                audioSignature = RECORDED_AUDIO_SIGNATURE.takeIf { recordedReady },
-                                audioPreparedAt = now.takeIf { recordedReady }
-                            )
-                        } else imported
-                        if (existing == null) {
-                            db.cardDao().insert(entity)
-                            inserted++
-                        } else {
-                            db.cardDao().update(entity)
-                            updated++
+                val prepared = collection.rows.mapIndexed { index, row ->
+                    scope.ensureActive()
+                    PreparedCard(
+                        row,
+                        extractMedia(row.fields.wordAudio),
+                        extractMedia(row.fields.exampleAudio),
+                        extractMedia(row.fields.explanationAudio)
+                    ).also {
+                        if (index % 25 == 0 || index == collection.rows.lastIndex) {
+                            reportCards("Extracting cards and audio", index + 1, collection.rows.size)
                         }
-                        if ((index + 1) % 25 == 0) reportCards("Saving cards", index + 1, total)
                     }
-                    _state.value = ImportProgress(running = true, message = "Finishing import…")
-                    val count = db.cardDao().countForDeck(deckInfo.id)
-                    val imports = db.importDao()
-                    val existingDeck = imports.deckById(deckInfo.id)
-                    imports.putDeck(
-                        existingDeck?.copy(
-                            name = deckInfo.name, cardCount = count, archiveName = archiveName, importedAt = now
-                        ) ?: DeckEntity(
-                            deckInfo.id, deckInfo.name, count, archiveName, now, dailyNewLimit = deckInfo.newLimit
-                        )
-                    )
-                    imports.selectDeck(deckInfo.id, now)
-                    imports.put(
+                }
+                collection to prepared
+            }
+            if (staging.deleteRecursively()) scratch = null
+            // Check for cancellation during the transaction and retain the commit outcome before cleanup.
+            return withContext(NonCancellable) {
+                val result = db.withTransaction {
+                    saveCollection(collection, prepared, archiveName) { scope.ensureActive() }
+                }
+                committed = true
+                result
+            }
+        } catch (failure: Exception) {
+            if (committed) throw failure
+            // Free up staging space before recording failures, including when SQLite ran out of space.
+            newMedia.removeAll { it.delete() }
+            if (scratch?.deleteRecursively() == true) scratch = null
+            val reported = if (failure.isOutOfSpace() && failure !is ImportSpaceException) {
+                ImportSpaceException("There is not enough free storage to import this deck.", failure)
+            } else failure
+            withContext(NonCancellable) {
+                runCatching {
+                    db.importDao().put(
                         ImportStateEntity(
-                            status = "DONE",
+                            status = "FAILED",
                             archiveName = archiveName,
-                            message = "Imported $count cards",
-                            cardsImported = count,
-                            updatedAt = now
+                            message = reported.message ?: reported::class.java.simpleName,
+                            updatedAt = System.currentTimeMillis()
                         )
                     )
                 }
-                ImportResult(
-                    cards = prepared.size,
-                    inserted = inserted,
-                    updated = updated,
-                    deckName = deckInfo.name
-                )
             }
-            return@withContext result
-        } catch (t: Throwable) {
-            runCatching {
-                db.importDao().put(
-                    ImportStateEntity(
-                        status = "FAILED",
-                        archiveName = archiveName,
-                        message = t.message ?: t::class.java.simpleName,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-            }
-            throw t
+            throw reported
         } finally {
-            tempArchive.delete()
-            tempDb?.delete()
+            if (!committed) newMedia.forEach { it.delete() }
+            scratch?.deleteRecursively()
         }
     }
 
+    private suspend fun saveCollection(
+        collection: AnkiCollection,
+        prepared: List<PreparedCard>,
+        archiveName: String,
+        checkActive: () -> Unit
+    ): ImportResult {
+        checkActive()
+        check(db.sessionDao().get()?.active != true) { "Finish the current session before importing a deck." }
+        val cards = db.cardDao()
+        val imports = db.importDao()
+        val reviewDao = db.reviewDao()
+        val now = System.currentTimeMillis()
+        var inserted = 0
+        val affectedDecks = collection.decks.keys.toMutableSet()
+        reportCards("Saving cards", 0, prepared.size)
+        for ((index, item) in prepared.withIndex()) {
+            checkActive()
+            val row = item.row
+            val deck = collection.decks.getValue(row.deckId)
+            val sourceKey = "${row.guid}:${row.ord}"
+            val existing = cards.bySourceKey(sourceKey)
+            existing?.let { affectedDecks.add(it.deckId) }
+            val fields = row.fields
+            val definitionsJson = JsonCodec.encodeList(fields.definitions)
+            val formsJson = JsonCodec.encodeList(fields.forms)
+            val history = collection.reviews[row.cardId].orEmpty()
+            val base = existing ?: CardEntity(
+                sourceKey = sourceKey,
+                noteId = row.noteId,
+                ankiCardId = row.cardId,
+                guid = row.guid,
+                sortIndex = fields.sortIndex,
+                word = fields.word,
+                front = fields.front,
+                formsJson = formsJson,
+                definitionsJson = definitionsJson,
+                example = fields.example,
+                translation = fields.translation,
+                sourceLanguage = fields.sourceLanguage
+            )
+            val canApplySourceSchedule = existing == null || existing.hasNoStudyProgress()
+            val scheduled = if (canApplySourceSchedule) {
+                row.schedule?.applyTo(
+                    base, collection.calendar, history, deck.learningStepCount, deck.relearningStepCount,
+                    deck.historicalRetention
+                ) ?: base
+            } else base
+
+            // Keep the existing recording when a declared asset is missing from the
+            // archive. Removing the sound tag explicitly clears the recording.
+            val previousAudio = existing?.takeIf { it.sourceLanguage == fields.sourceLanguage }
+            val imported = scheduled.copy(
+                deckId = deck.id,
+                noteId = row.noteId,
+                ankiCardId = row.cardId,
+                sortIndex = fields.sortIndex,
+                word = fields.word,
+                front = fields.front,
+                formsJson = formsJson,
+                definitionsJson = definitionsJson,
+                example = fields.example,
+                translation = fields.translation,
+                sourceLanguage = fields.sourceLanguage,
+                wordAudioPath = recordingPath(fields.wordAudio, item.wordAudioPath, previousAudio?.wordAudioPath),
+                exampleAudioPath = recordingPath(fields.exampleAudio, item.exampleAudioPath, previousAudio?.exampleAudioPath),
+                explanationAudioPath = recordingPath(
+                    fields.explanationAudio, item.explanationAudioPath, previousAudio?.explanationAudioPath
+                ),
+                updatedAt = now
+            )
+            val recordedReady = imported.explanationAudioPath != null &&
+                (imported.wordAudioPath != null || imported.exampleAudioPath != null)
+            val audioInputsChanged = existing != null && !imported.hasSameAudioInputs(existing)
+            val entity = if (recordedReady != (base.audioSignature == RECORDED_AUDIO_SIGNATURE) || audioInputsChanged) {
+                imported.copy(
+                    wordTtsPath = null,
+                    exampleTtsPath = null,
+                    answerAudioPathsJson = null,
+                    audioSignature = RECORDED_AUDIO_SIGNATURE.takeIf { recordedReady },
+                    audioPreparedAt = now.takeIf { recordedReady },
+                    audioPreparationError = null
+                )
+            } else imported
+            val saved = if (existing == null) {
+                inserted++
+                entity.copy(id = cards.insert(entity))
+            } else {
+                cards.update(entity)
+                entity
+            }
+            for ((reviewIndex, review) in history.withIndex()) {
+                checkActive()
+                val event = review.toEntity(
+                    saved, collection.calendar, history.getOrNull(reviewIndex - 1), history.getOrNull(reviewIndex + 1)
+                )
+                reviewDao.insert(event)
+            }
+            if ((index + 1) % 25 == 0) reportCards("Saving cards", index + 1, prepared.size)
+        }
+
+        _state.value = ImportProgress(running = true, message = "Finishing import…")
+        for (deckId in affectedDecks) {
+            val incoming = collection.decks[deckId]
+            val count = cards.countForDeck(deckId)
+            val existing = imports.deckById(deckId)
+            if (incoming != null) {
+                imports.putDeck(
+                    existing?.copy(
+                        name = incoming.name,
+                        cardCount = count,
+                        archiveName = archiveName,
+                        importedAt = now,
+                        learningSteps = existing.learningSteps ?: incoming.learningSteps,
+                        relearningSteps = existing.relearningSteps ?: incoming.relearningSteps
+                    ) ?: incoming.toEntity(count, archiveName, now)
+                )
+            } else if (existing != null && existing.cardCount != count) {
+                imports.putDeck(existing.copy(cardCount = count))
+            }
+        }
+
+        val primaryDeck = collection.decks.getValue(collection.rows.first().deckId)
+        imports.selectDeck(primaryDeck.id, now)
+        val total = prepared.size
+        val deckCount = collection.decks.size
+        val summary = if (deckCount > 1) "Imported $total cards across $deckCount decks" else "Imported $total cards"
+        imports.put(
+            ImportStateEntity(
+                status = "DONE", archiveName = archiveName, message = summary, cardsImported = total, updatedAt = now
+            )
+        )
+        checkActive()
+        return ImportResult(total, inserted, total - inserted, primaryDeck.name, deckCount)
+    }
+
+    private fun CardEntity.hasNoStudyProgress(): Boolean =
+        isNew && reps == 0 && lapses == 0 && due == 0L && lastReview == null &&
+            introducedOn == null && !suspended
+
     private fun archiveMetadata(uri: Uri): Pair<String?, Long?> {
+        if (uri.scheme == "file") {
+            val file = uri.path?.let(::File)
+            return file?.name to file?.length()?.takeIf { it > 0L }
+        }
         val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
         return runCatching {
             context.contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
                 if (!cursor.moveToFirst()) return@use null
-                val name = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val size = cursor.getColumnIndex(OpenableColumns.SIZE)
-                val bytes = if (size >= 0 && !cursor.isNull(size)) cursor.getLong(size) else null
-                (if (name >= 0) cursor.getString(name) else null) to bytes?.takeIf { it > 0L }
+                cursor.stringOrNull(OpenableColumns.DISPLAY_NAME) to
+                    cursor.longOrNull(OpenableColumns.SIZE)?.takeIf { it > 0L }
             }
         }.getOrNull() ?: (null to null)
     }
 
-    private fun copyArchive(input: InputStream, target: File, size: Long?) {
+    private fun copyFile(input: InputStream, target: File, size: Long?, onProgress: (Long) -> Unit) {
+        val directory = checkNotNull(target.parentFile)
+        requireSpace(directory, size ?: 0L)
         val buffer = ByteArray(64 * 1024)
         var copied = 0L
         var nextUpdate = 0L
-        val totalLabel = size?.let { " of ${Formatter.formatShortFileSize(context, it)}" }.orEmpty()
-        FileOutputStream(target).use { output ->
+        target.outputStream().use { output ->
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) break
+                if (size == null || copied + count > size) requireSpace(directory, count.toLong())
                 output.write(buffer, 0, count)
                 copied += count
                 if (copied >= nextUpdate || copied == size) {
-                    _state.value = ImportProgress(
-                        running = true,
-                        fraction = size?.let { (copied.toFloat() / it).coerceIn(0f, 1f) },
-                        message = "Copying archive · ${Formatter.formatShortFileSize(context, copied)}$totalLabel"
-                    )
+                    onProgress(copied)
                     nextUpdate = copied + 1024 * 1024
                 }
             }
         }
+    }
+
+    private fun requireSpace(directory: File, needed: Long) {
+        if (usableSpace(directory) < needed) {
+            val label = Formatter.formatShortFileSize(context, needed)
+            throw ImportSpaceException("There is not enough free storage to import this deck. This step needs $label.")
+        }
+    }
+
+    private fun Throwable.isOutOfSpace(): Boolean = generateSequence(this) { it.cause }.any {
+        it is SQLiteFullException || it is ImportSpaceException ||
+            (it is ErrnoException && it.errno == OsConstants.ENOSPC) ||
+            (it is IOException && it.message?.contains("No space left on device", ignoreCase = true) == true)
+    }
+
+    private fun reportCopy(copied: Long, size: Long?) {
+        val totalLabel = size?.takeIf { it > 0 }?.let {
+            " of ${Formatter.formatShortFileSize(context, it)}"
+        }.orEmpty()
+        _state.value = ImportProgress(
+            running = true,
+            fraction = size?.takeIf { it > 0 }?.let { (copied.toFloat() / it).coerceIn(0f, 1f) },
+            message = "Copying archive · ${Formatter.formatShortFileSize(context, copied)}$totalLabel"
+        )
     }
 
     private fun reportCards(stage: String, processed: Int, total: Int) {
@@ -309,121 +412,22 @@ class ApkgImporter(
         val entry = zip.getEntry("media") ?: return emptyMap()
         val json = zip.getInputStream(entry).bufferedReader().use { it.readText() }
         val obj = JSONObject(json)
-        val result = HashMap<String, String>()
-        obj.keys().forEach { key ->
-            result[obj.getString(key)] = key
-        }
-        return result
+        return obj.keys().asSequence().associateBy(obj::getString)
     }
 
     private fun recordingPath(declaredName: String?, extracted: String?, previous: String?): String? =
         declaredName?.let { extracted ?: previous?.takeIf(store::exists) }
 
-    private data class Row(
-        val noteId: Long,
-        val guid: String,
-        val cardId: Long,
-        val ord: Int,
-        val deckId: Long,
-        val fields: DeckParser.Fields
-    )
-
     private data class PreparedCard(
-        val row: Row,
+        val row: AnkiCollectionCard,
         val wordAudioPath: String?,
         val exampleAudioPath: String?,
         val explanationAudioPath: String?
     )
 
-    private data class DeckInfo(val id: Long, val name: String, val newLimit: Int?)
+    private class ImportSpaceException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-    private fun readCollection(dbFile: File): Pair<List<Row>, DeckInfo> {
-        return SQLiteDatabase.openDatabase(
-            dbFile.path,
-            null,
-            SQLiteDatabase.OPEN_READONLY
-        ).use { sqlite ->
-            val (models, decks, presets) = sqlite.rawQuery("SELECT * FROM col LIMIT 1", null).use { cursor ->
-                check(cursor.moveToFirst()) { "The archive is missing Anki collection metadata" }
-                val modelColumn = cursor.getColumnIndex("models")
-                val models = if (modelColumn >= 0) JSONObject(cursor.getString(modelColumn) ?: "{}") else null
-                val presetColumn = cursor.getColumnIndex("dconf")
-                val presets = if (presetColumn < 0) null else cursor.getString(presetColumn)
-                    ?.takeIf { it.isNotBlank() }?.let(::JSONObject)
-                Triple(models, JSONObject(cursor.string("decks")), presets)
-            }
-            val layouts = mutableMapOf<Long, DeckParser.Layout>()
-            val rows = mutableListOf<Row>()
-            sqlite.rawQuery(
-                """
-                SELECT n.*, c.id AS cardId, c.ord AS cardOrd, c.did AS deckId, c.due AS position
-                FROM notes n JOIN cards c ON c.nid = n.id
-                """.trimIndent(),
-                null
-            ).use { cursor ->
-                val modelColumn = cursor.getColumnIndex("mid")
-                check((modelColumn >= 0) == (models != null)) { "The archive is missing Anki note-type metadata" }
-                while (cursor.moveToNext()) {
-                    val flds = cursor.string("flds")
-                    val layout = if (models == null) {
-                        DeckParser.legacyLayout(flds)
-                            ?: error("Unsupported note fields without Anki note-type metadata")
-                    } else {
-                        val modelId = cursor.getLong(modelColumn)
-                        layouts.getOrPut(modelId) { readNoteLayout(models, modelId) }
-                    }
-                    rows += Row(
-                        noteId = cursor.long("id"),
-                        guid = cursor.string("guid"),
-                        cardId = cursor.long("cardId"),
-                        ord = cursor.int("cardOrd"),
-                        deckId = cursor.long("deckId"),
-                        fields = layout.parse(flds, cursor.int("position"))
-                    )
-                }
-            }
-            check(rows.isNotEmpty()) { "The archive contains no cards" }
-            val ordered = rows.sortedWith(
-                compareBy<Row> { it.fields.sortIndex }
-                    .thenBy { it.noteId }
-                    .thenBy { it.ord }
-            )
-            ordered to readDeckInfo(decks, presets, ordered.first().deckId)
-        }
+    private companion object {
+        const val SCRATCH_PREFIX = "apkg-import-"
     }
-
-    private fun readNoteLayout(models: JSONObject, modelId: Long): DeckParser.Layout {
-        val model = models.optJSONObject(modelId.toString())
-            ?: error("The archive references an unknown Anki note type ($modelId)")
-        val name = model.optString("name", modelId.toString())
-        val fields = model.optJSONArray("flds")
-        val ordinals = mutableMapOf<String, Int>()
-        if (fields != null) {
-            for (index in 0 until fields.length()) {
-                val field = fields.optJSONObject(index) ?: continue
-                val ordinal = field.optInt("ord", -1)
-                ordinals[field.optString("name")] = if (ordinal in 0 until fields.length()) ordinal else -1
-            }
-        }
-        return DeckParser.layout(ordinals)
-            ?: error("Unsupported Anki note type \"$name\". Supported note types are DE1K and MvJ Listening.")
-    }
-
-    private fun readDeckInfo(decks: JSONObject, presets: JSONObject?, fallbackId: Long): DeckInfo {
-        val id = if (decks.has(fallbackId.toString())) fallbackId else {
-            decks.keys().asSequence().firstOrNull()?.toLongOrNull() ?: fallbackId
-        }
-        val deck = decks.optJSONObject(id.toString())
-        val name = deck?.optString("name")
-            ?.takeIf { it.isNotBlank() } ?: "Imported deck"
-        val preset = deck?.optString("conf")?.let { presets?.optJSONObject(it) }
-        val limit = deck?.optInt("newLimit", -1)?.takeIf { it >= 0 }
-            ?: preset?.optJSONObject("new")?.optInt("perDay", -1)?.takeIf { it >= 0 }
-        return DeckInfo(id, name, limit?.coerceAtMost(MAX_DAILY_NEW_LIMIT))
-    }
-
-    private fun Cursor.long(column: String): Long = getLong(getColumnIndexOrThrow(column))
-    private fun Cursor.int(column: String): Int = getInt(getColumnIndexOrThrow(column))
-    private fun Cursor.string(column: String): String =
-        getString(getColumnIndexOrThrow(column)) ?: ""
 }

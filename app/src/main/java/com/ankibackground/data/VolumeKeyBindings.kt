@@ -12,12 +12,15 @@ enum class VolumeKeyAction(val label: String) {
     REVEAL("Reveal answer"),
     GOOD("Good"),
     AGAIN("Again"),
+    HARD("Hard"),
+    EASY("Easy"),
     REPLAY("Replay audio"),
     PAUSE("Pause"),
     RESUME("Resume"),
     NONE("No action")
 }
 
+@kotlinx.serialization.Serializable
 data class VolumeKeyBindings(
     val upPress: VolumeKeyAction = VolumeKeyAction.ADVANCE,
     val downPress: VolumeKeyAction = VolumeKeyAction.AGAIN,

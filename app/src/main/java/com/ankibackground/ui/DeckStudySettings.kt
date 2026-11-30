@@ -1,5 +1,13 @@
 package com.ankibackground.ui
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.RadioButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
@@ -25,6 +33,7 @@ internal fun DeckStudySettings(
     deck: DeckEntity,
     defaultNewLimit: Int,
     onSaveStudySettings: (Int?, Int) -> Unit,
+    onQueueOptions: (String, String, Int, String) -> Unit,
     onSaveWeights: (String?) -> Unit
 ) {
     var dailyLimit by rememberSaveable(deck.id, deck.dailyNewLimit) {
@@ -79,6 +88,11 @@ internal fun DeckStudySettings(
         Text("Save study settings")
     }
 
+    var editingQueue by rememberSaveable(deck.id) { mutableStateOf(false) }
+    TextButton(onClick = { editingQueue = true }) { Text("Learning steps and queue") }
+    if (editingQueue) {
+        QueueOptionsDialog(deck, onDismiss = { editingQueue = false }, onSave = onQueueOptions)
+    }
     var editingWeights by rememberSaveable(deck.id) { mutableStateOf(false) }
     TextButton(onClick = { editingWeights = true }) {
         Text(if (deck.fsrsWeights == null) "FSRS-6 weights · Default" else "FSRS-6 weights · Custom")
@@ -131,6 +145,45 @@ private fun FsrsWeightsDialog(
                 enabled = error == null && input.trim() != savedWeights.orEmpty()
             ) { Text("Save weights") }
         },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+
+@Composable
+private fun QueueOptionsDialog(
+    deck: DeckEntity,
+    onDismiss: () -> Unit,
+    onSave: (String, String, Int, String) -> Unit
+) {
+    var learning by rememberSaveable(deck.id) { mutableStateOf(deck.learningSteps ?: "1 10") }
+    var relearning by rememberSaveable(deck.id) { mutableStateOf(deck.relearningSteps ?: "10") }
+    var ahead by rememberSaveable(deck.id) { mutableStateOf(deck.learnAheadMinutes.toString()) }
+    var order by rememberSaveable(deck.id) { mutableStateOf(deck.newCardOrder) }
+    val minutes = ahead.toIntOrNull()?.takeIf { it in 0..1440 }
+    val valid = minutes != null && FsrsScheduler.parseSteps(learning) != null && FsrsScheduler.parseSteps(relearning) != null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Learning steps and queue") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("Enter steps in minutes, separated by spaces. Leave blank for no steps.")
+                OutlinedTextField(learning, { learning = it }, label = { Text("Learning steps") }, singleLine = true)
+                OutlinedTextField(relearning, { relearning = it }, label = { Text("Relearning steps") }, singleLine = true)
+                OutlinedTextField(ahead, { ahead = it }, label = { Text("Learn ahead (0–1440 min)") }, singleLine = true)
+                Text("Order after due learning cards")
+                listOf("REVIEWS_FIRST" to "Reviews first", "NEW_FIRST" to "New cards first", "MIXED" to "Alternate reviews and new cards").forEach { (key, label) ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { order = key }) {
+                        RadioButton(selected = order == key, onClick = null)
+                        Text(label, Modifier.padding(8.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(enabled = valid, onClick = {
+            minutes?.let { onSave(learning.trim(), relearning.trim(), it, order) }
+            onDismiss()
+        }) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
 }

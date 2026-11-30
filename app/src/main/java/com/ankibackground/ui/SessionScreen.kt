@@ -1,5 +1,6 @@
 package com.ankibackground.ui
 
+import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,7 +25,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,7 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -49,8 +49,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankibackground.data.Side
 import com.ankibackground.session.Phase
+import com.ankibackground.session.SessionControl
 import com.ankibackground.session.SessionSnapshot
 import com.ankibackground.session.hintsFor
+import com.ankibackground.session.label
+import com.ankibackground.session.sessionRatings
+import io.github.openspacedrepetition.Rating
+import java.util.Date
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -62,11 +67,12 @@ fun SessionScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val keyServiceEnabled = volumeKeyServiceEnabled()
     val keyHints = if (settings.sideButtonsEnabled && keyServiceEnabled) {
-        settings.volumeKeys.hintsFor(snapshot.phase)
+        settings.volumeKeys.hintsFor(snapshot.phase, settings.fourRatingsEnabled)
     } else {
         emptyList()
     }
-    var confirmFinish by remember { mutableStateOf(false) }
+    val renderedSnapshot = snapshot
+    var finishTarget by remember { mutableStateOf<SessionSnapshot?>(null) }
 
     BackHandler {
         if (snapshot.phase == Phase.FINISHED) viewModel.dismissResult()
@@ -88,7 +94,8 @@ fun SessionScreen(
                 actions = {
                     if (snapshot.active) {
                         IconButton(onClick = {
-                            if (snapshot.phase == Phase.PAUSED) viewModel.resume() else viewModel.pause()
+                            val action = if (renderedSnapshot.paused) SessionControl.RESUME else SessionControl.PAUSE
+                            viewModel.control(renderedSnapshot, action)
                         }) {
                             Icon(
                                 if (snapshot.phase == Phase.PAUSED) Icons.Outlined.PlayArrow
@@ -96,7 +103,7 @@ fun SessionScreen(
                                 contentDescription = if (snapshot.phase == Phase.PAUSED) "Resume" else "Pause"
                             )
                         }
-                        IconButton(onClick = { confirmFinish = true }) {
+                        IconButton(onClick = { finishTarget = renderedSnapshot }) {
                             Icon(Icons.Outlined.Stop, contentDescription = "Finish session")
                         }
                     }
@@ -117,6 +124,8 @@ fun SessionScreen(
             when (snapshot.phase) {
                 Phase.FINISHED -> FinishedContent(
                     snapshot = snapshot,
+                    fourRatingsEnabled = settings.fourRatingsEnabled,
+                    onUndo = { viewModel.undoGrade(renderedSnapshot) },
                     onDone = {
                         viewModel.dismissResult()
                         onBack()
@@ -125,23 +134,24 @@ fun SessionScreen(
                 Phase.IDLE -> IdleContent(onStart = viewModel::startSession)
                 else -> ActiveContent(
                     snapshot = snapshot,
+                    fourRatingsEnabled = settings.fourRatingsEnabled,
                     keyHints = keyHints,
-                    onReveal = viewModel::reveal,
-                    onGood = viewModel::gradeGood,
-                    onAgain = viewModel::gradeAgain,
-                    onResume = viewModel::resume,
-                    onPause = viewModel::pause,
+                    onReveal = { viewModel.control(renderedSnapshot, SessionControl.REVEAL) },
+                    onGrade = { viewModel.grade(renderedSnapshot, it) },
+                    onUndo = { viewModel.undoGrade(renderedSnapshot) },
+                    onResume = { viewModel.control(renderedSnapshot, SessionControl.RESUME) },
+                    onPause = { viewModel.control(renderedSnapshot, SessionControl.PAUSE) },
                     onReplay = viewModel::replay,
-                    onFinish = { confirmFinish = true }
+                    onFinish = { finishTarget = renderedSnapshot }
                 )
             }
             Spacer(Modifier.height(24.dp))
         }
     }
 
-    if (confirmFinish) {
+    finishTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { confirmFinish = false },
+            onDismissRequest = { finishTarget = null },
             title = { Text("Finish session?") },
             text = {
                 Text(
@@ -151,12 +161,12 @@ fun SessionScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    confirmFinish = false
-                    viewModel.finish()
+                    finishTarget = null
+                    viewModel.control(target, SessionControl.FINISH)
                 }) { Text("Finish") }
             },
             dismissButton = {
-                TextButton(onClick = { confirmFinish = false }) { Text("Cancel") }
+                TextButton(onClick = { finishTarget = null }) { Text("Cancel") }
             }
         )
     }
@@ -165,10 +175,11 @@ fun SessionScreen(
 @Composable
 private fun ActiveContent(
     snapshot: SessionSnapshot,
+    fourRatingsEnabled: Boolean,
     keyHints: List<String>,
     onReveal: () -> Unit,
-    onGood: () -> Unit,
-    onAgain: () -> Unit,
+    onGrade: (Rating) -> Unit,
+    onUndo: () -> Unit,
     onResume: () -> Unit,
     onPause: () -> Unit,
     onReplay: () -> Unit,
@@ -256,15 +267,21 @@ private fun ActiveContent(
         Text(
             snapshot.message!!,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.error,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
         )
     }
 
     Text(
-        "Reviewed ${snapshot.reviewed} · Good ${snapshot.good} · Again ${snapshot.again}",
+        buildString {
+            append("Reviewed ${snapshot.reviewed} · Good ${snapshot.good} · Again ${snapshot.again}")
+            if (fourRatingsEnabled || snapshot.hard > 0 || snapshot.easy > 0) {
+                append(" · Hard ${snapshot.hard} · Easy ${snapshot.easy}")
+            }
+        },
         style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center
     )
 
     when {
@@ -291,29 +308,17 @@ private fun ActiveContent(
             }
         }
         else -> {
-            Button(
-                onClick = onGood,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(58.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                )
-            ) {
-                Text("Good", style = MaterialTheme.typography.titleMedium)
-            }
-            Button(
-                onClick = onAgain,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(58.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError
-                )
-            ) {
-                Text("Again", style = MaterialTheme.typography.titleMedium)
+            sessionRatings(fourRatingsEnabled).chunked(if (fourRatingsEnabled) 2 else 1).forEach { ratings ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ratings.forEach { rating ->
+                        GradeButton(
+                            rating = rating,
+                            interval = snapshot.ratingIntervals[rating]?.label,
+                            onClick = { onGrade(rating) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
         }
     }
@@ -338,7 +343,27 @@ private fun ActiveContent(
         }
     }
 
+    if (snapshot.canUndo) TextButton(onClick = onUndo) { Text("Undo last grade") }
     if (keyHints.isNotEmpty()) KeyHints(keyHints)
+}
+
+@Composable
+private fun GradeButton(rating: Rating, interval: String?, onClick: () -> Unit, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        colors = when (rating) {
+            Rating.AGAIN -> ButtonDefaults.buttonColors(colors.error, colors.onError)
+            Rating.GOOD -> ButtonDefaults.buttonColors()
+            Rating.HARD, Rating.EASY -> ButtonDefaults.buttonColors(colors.secondaryContainer, colors.onSecondaryContainer)
+        }
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(rating.label, style = MaterialTheme.typography.titleMedium)
+            if (interval != null) Text(interval, style = MaterialTheme.typography.labelMedium)
+        }
+    }
 }
 
 @Composable
@@ -371,7 +396,12 @@ private fun IdleContent(onStart: () -> Unit) {
 }
 
 @Composable
-private fun FinishedContent(snapshot: SessionSnapshot, onDone: () -> Unit) {
+private fun FinishedContent(
+    snapshot: SessionSnapshot,
+    fourRatingsEnabled: Boolean,
+    onUndo: () -> Unit,
+    onDone: () -> Unit
+) {
     Icon(
         Icons.Outlined.CheckCircle,
         contentDescription = null,
@@ -392,20 +422,37 @@ private fun FinishedContent(snapshot: SessionSnapshot, onDone: () -> Unit) {
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(18.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            FinishStat("Reviewed", snapshot.reviewed.toString())
-            FinishStat("Good", snapshot.good.toString())
-            FinishStat("Again", snapshot.again.toString())
+        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                FinishStat("Reviewed", snapshot.reviewed.toString())
+                FinishStat("Good", snapshot.good.toString())
+                FinishStat("Again", snapshot.again.toString())
+            }
+            if (fourRatingsEnabled || snapshot.hard > 0 || snapshot.easy > 0) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    FinishStat("Hard", snapshot.hard.toString())
+                    FinishStat("Easy", snapshot.easy.toString())
+                }
+            }
         }
+    }
+    snapshot.nextRepeatAt?.let {
+        Text(nextRepeatLabel(it), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+    }
+    if (snapshot.canUndo) {
+        OutlinedButton(onClick = onUndo, modifier = Modifier.fillMaxWidth()) { Text("Undo last grade") }
     }
     Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) {
         Text("Back to library")
     }
+}
+
+@Composable
+internal fun nextRepeatLabel(timestamp: Long): String {
+    val context = LocalContext.current
+    val date = Date(timestamp)
+    return "Next scheduled repeat · ${DateFormat.getMediumDateFormat(context).format(date)} " +
+        DateFormat.getTimeFormat(context).format(date)
 }
 
 @Composable

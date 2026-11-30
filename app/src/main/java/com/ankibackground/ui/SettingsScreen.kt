@@ -111,6 +111,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                             onSaveStudySettings = { limit, retention ->
                                 viewModel.setStudySettings(deck.id, limit, retention)
                             },
+                            onQueueOptions = { l, r, a, o -> viewModel.setQueueOptions(deck.id, l, r, a, o) },
                             onSaveWeights = { viewModel.setFsrsWeights(deck.id, it) }
                         )
                         val sourceLanguage by remember(deck.id) {
@@ -121,6 +122,28 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                             sourceLanguage = sourceLanguage,
                             enabled = !library.importing && !library.sessionActive,
                             onApply = { viewModel.setPlaybackOrder(deck.id, it) }
+                        )
+                    }
+                }
+            }
+            item {
+                SettingsSection("Review ratings") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Enable Hard and Easy", fontWeight = FontWeight.Medium)
+                            Text(
+                                "Add two grades to the answer screen and the volume-key choices.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.fourRatingsEnabled,
+                            onCheckedChange = viewModel::setFourRatingsEnabled
                         )
                     }
                 }
@@ -252,8 +275,10 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         prep = prep,
                         library = library,
                         onPrepare = viewModel::prepareAudio,
-                        onPause = viewModel::pauseAudioPreparation
+                        onPause = viewModel::pauseAudioPreparation,
+                        onRetryFailed = viewModel::retryFailedAudio
                     )
+                    AudioStorageControls(viewModel, library, prep)
                 }
             }
             item {
@@ -324,7 +349,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         Text("Open accessibility settings")
                     }
                     VolumeKeyGesture.entries.forEach { gesture ->
-                        VolumeKeyActionMenu(gesture, settings.volumeKeys[gesture]) { action ->
+                        VolumeKeyActionMenu(gesture, settings.volumeKeys[gesture], settings.fourRatingsEnabled) { action ->
                             viewModel.setVolumeKeyAction(gesture, action)
                         }
                     }
@@ -335,6 +360,9 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+            item {
+                SettingsSection("Backup and restore") { BackupControls(viewModel) }
             }
             item {
                 SettingsSection("About") {
@@ -363,12 +391,17 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
 private fun VolumeKeyActionMenu(
     gesture: VolumeKeyGesture,
     selected: VolumeKeyAction,
+    fourRatingsEnabled: Boolean,
     onSelect: (VolumeKeyAction) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
     ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
         OutlinedTextField(
-            value = selected.label,
+            value = if (!fourRatingsEnabled && (selected == VolumeKeyAction.HARD || selected == VolumeKeyAction.EASY)) {
+                "${selected.label} (disabled)"
+            } else {
+                selected.label
+            },
             onValueChange = {},
             readOnly = true,
             label = { Text(gesture.label) },
@@ -376,7 +409,9 @@ private fun VolumeKeyActionMenu(
             modifier = Modifier.menuAnchor().fillMaxWidth()
         )
         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            VolumeKeyAction.entries.forEach { action ->
+            VolumeKeyAction.entries.filter { action ->
+                fourRatingsEnabled || (action != VolumeKeyAction.HARD && action != VolumeKeyAction.EASY)
+            }.forEach { action ->
                 DropdownMenuItem(
                     text = { Text(action.label) },
                     onClick = {

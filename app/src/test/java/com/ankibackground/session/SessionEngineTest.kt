@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -71,7 +72,7 @@ class SessionEngineTest {
     }
 
     private class FakePlayer : AudioPlayer {
-        var playCount = 0
+        @Volatile var playCount = 0
         var lastFiles: List<File> = emptyList()
         override fun play(files: List<File>, onEnded: () -> Unit, onError: (String) -> Unit) {
             playCount++
@@ -147,6 +148,196 @@ class SessionEngineTest {
         assertEquals(today, db.cardDao().byId(question.cardId!!)!!.introducedOn)
         // The next new card is on screen but has not been graded, so it is not counted yet.
         assertEquals(null, db.cardDao().byId(next.cardId!!)!!.introducedOn)
+    }
+
+    @Test
+    fun notificationControlsExpireOnSideChangesAndAcrossPauseResume() = runBlocking {
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        engine.onControl(SessionControl.REVEAL, question.controlId)
+        val answer = await { it.phase == Phase.ANSWER }
+
+        engine.onControl(SessionControl.PAUSE, question.controlId)
+        engine.onControl(SessionControl.PAUSE, answer.controlId)
+        val paused = await { it.phase == Phase.PAUSED }
+        engine.onControl(SessionControl.RESUME, paused.controlId)
+        val resumed = await { it.phase == Phase.ANSWER }
+        assertEquals(answer.presentationId, resumed.presentationId)
+        assertNotEquals(answer.controlId, resumed.controlId)
+
+        engine.onControl(SessionControl.GOOD, answer.controlId)
+        engine.onControl(SessionControl.PAUSE, resumed.controlId)
+        val pausedAgain = await { it.phase == Phase.PAUSED && it.controlId != paused.controlId }
+        engine.onControl(SessionControl.RESUME, paused.controlId)
+        engine.onControl(SessionControl.FINISH, pausedAgain.controlId)
+        assertEquals(0, await { it.phase == Phase.FINISHED }.reviewed)
+
+        engine.startSession()
+        val next = await { it.phase == Phase.QUESTION && it.presentationId != question.presentationId }
+        engine.onControl(SessionControl.FINISH, pausedAgain.controlId)
+        engine.onControl(SessionControl.REVEAL, next.controlId)
+        val ready = await { it.phase == Phase.ANSWER }
+        engine.onControl(SessionControl.GOOD, ready.controlId)
+        assertEquals(1, await { it.phase == Phase.QUESTION && it.reviewed == 1 }.reviewed)
+    }
+
+    @Test
+    fun undoRestoresNewCardAndDailyLimitWithoutReplacingNewerAudio() = runBlocking {
+        val cards = db.cardDao()
+        val original = checkNotNull(cards.bySourceKey("guid-1:0"))
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        engine.reveal(question.presentationId)
+        val answer = await { it.phase == Phase.ANSWER }
+        engine.grade(answer.presentationId, Rating.GOOD)
+        val next = await { it.phase == Phase.QUESTION && it.presentationId != answer.presentationId }
+        assertEquals(1, introducedToday())
+        val changed = db.cardDao().byId(original.id)!!.copy(wordAudioPath = "recorded/fresh.mp3", updatedAt = now + 10)
+        cards.update(changed)
+
+        engine.onControl(SessionControl.UNDO, next.controlId)
+        val undone = await { it.phase == Phase.ANSWER && it.presentationId != answer.presentationId }
+        assertEquals(original.id, undone.cardId)
+        assertEquals(0, undone.reviewed)
+        assertEquals(0, undone.good)
+        assertFalse(undone.canUndo)
+        assertEquals(original.copy(wordAudioPath = "recorded/fresh.mp3", updatedAt = now + 10), cards.byId(original.id))
+        assertEquals(0, introducedToday())
+        assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+        assertEquals(undone.presentationId, db.sessionDao().get()?.presentationId)
+
+        engine.grade(answer.presentationId, Rating.AGAIN)
+        engine.onControl(SessionControl.UNDO, next.controlId)
+        engine.grade(undone.presentationId, Rating.GOOD)
+        val corrected = await { it.phase == Phase.QUESTION && it.reviewed == 1 }
+        assertTrue(corrected.canUndo)
+        assertEquals(1, corrected.good)
+        assertEquals(0, corrected.again)
+        assertEquals(1, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+    }
+
+    @Test
+    fun restoredFinalGradeCanBeUndoneAndReturnsTheReviewScheduleExactly() = runBlocking {
+        val cards = db.cardDao()
+        val original = checkNotNull(cards.bySourceKey("guid-1:0")).copy(
+            fsrsState = 2,
+            stability = 6.0,
+            difficulty = 5.0,
+            due = now - 1,
+            lastReview = now - 6 * 86_400_000,
+            reps = 8,
+            lapses = 2,
+            introducedOn = "2026-10-01",
+            updatedAt = now - 6 * 86_400_000
+        )
+        cards.update(original)
+        db.importDao().putDeck(DeckEntity(1L, "Deck", 3, null, importedAt = 1L, dailyNewLimit = 0))
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        engine.reveal(question.presentationId)
+        val answer = await { it.phase == Phase.ANSWER }
+        engine.grade(answer.presentationId, Rating.GOOD)
+        val finished = await { it.phase == Phase.FINISHED }
+        assertTrue(finished.canUndo)
+        assertEquals(answer.ratingIntervals.getValue(Rating.GOOD).due, finished.nextRepeatAt)
+        assertEquals(cards.byId(original.id)?.due, finished.nextRepeatAt)
+        engine.detachPlayer()
+
+        val restarted = SessionEngine(db, settings, audio, scope) { now }
+        restarted.attachPlayer(FakePlayer())
+        restarted.restoreResult()
+        val restored = withTimeout(10_000) { restarted.state.first { it.phase == Phase.FINISHED } }
+        assertEquals(1, restored.reviewed)
+        assertEquals(1, restored.good)
+        assertEquals(finished.nextRepeatAt, restored.nextRepeatAt)
+        assertNotEquals(finished.controlId, restored.controlId)
+        restarted.onControl(SessionControl.UNDO, restored.controlId)
+        val undone = withTimeout(10_000) { restarted.state.first { it.phase == Phase.ANSWER } }
+        assertEquals(0, undone.reviewed)
+        assertEquals(0, undone.good)
+        assertEquals(original, cards.byId(original.id))
+        assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+        assertEquals(null, db.sessionDao().get()?.finishedAt)
+    }
+
+    @Test
+    fun audioFocusMustBeReacquiredBeforeResumeReplaysTheSavedSide() = runBlocking {
+        var focusGranted = true
+        engine.attachPlayer(player, acquireFocus = { focusGranted })
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        engine.reveal(question.presentationId)
+        await { it.phase == Phase.ANSWER }
+        withTimeout(10_000) {
+            while (player.playCount < 2) delay(5)
+        }
+
+        focusGranted = false
+        engine.onAudioInterrupted()
+        val paused = await { it.phase == Phase.PAUSED }
+        assertEquals(Side.ANSWER, paused.side)
+        engine.resumeSession()
+        await { it.phase == Phase.PAUSED && it.message.orEmpty().contains("busy") }
+        assertEquals(2, player.playCount)
+        assertTrue(db.sessionDao().get()!!.paused)
+
+        focusGranted = true
+        engine.resumeSession()
+        val resumed = await { it.phase == Phase.ANSWER }
+        assertEquals(question.presentationId, resumed.presentationId)
+        withTimeout(10_000) {
+            while (player.playCount < 3) delay(5)
+        }
+        assertFalse(db.sessionDao().get()!!.paused)
+    }
+
+    @Test
+    fun optionalHardAndEasyUseThePreviewedSchedulesAndPersistTheirCounters() = runBlocking {
+        val previousSettings = settings.current()
+        val deck = DeckEntity(1L, "Deck", 3, null, importedAt = 1L, learningSteps = "0.5 8")
+        db.importDao().putDeck(deck)
+        try {
+            settings.setFourRatingsEnabled(false)
+            settings.setVolumeKeyAction(VolumeKeyGesture.UP_PRESS, VolumeKeyAction.HARD)
+            settings.setSideButtonsEnabled(true)
+            engine.startSession()
+            val first = await { it.phase == Phase.QUESTION }
+            engine.reveal(first.presentationId)
+            val firstAnswer = await { it.phase == Phase.ANSWER }
+            assertEquals("30 s", firstAnswer.ratingIntervals.getValue(Rating.AGAIN).label)
+            assertEquals("8 min", firstAnswer.ratingIntervals.getValue(Rating.GOOD).label)
+            engine.grade(firstAnswer.presentationId, Rating.EASY)
+            assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+
+            settings.setFourRatingsEnabled(true)
+            assertTrue(SettingsRepository(context).current().fourRatingsEnabled)
+            withTimeout(10_000) {
+                while (engine.state.value.phase == Phase.ANSWER) {
+                    engine.hardwareKeyTarget()?.let { engine.onHardwareKey(VolumeKeyGesture.UP_PRESS, it) }
+                    delay(30)
+                }
+            }
+            val second = await { it.phase == Phase.QUESTION && it.presentationId != first.presentationId }
+            assertEquals(1, second.hard)
+            val hardReview = checkNotNull(db.reviewDao().byPresentation(firstAnswer.presentationId!!))
+            assertEquals(Rating.HARD.value, hardReview.rating)
+            assertEquals(firstAnswer.ratingIntervals.getValue(Rating.HARD).due, hardReview.dueAfter)
+
+            engine.reveal(second.presentationId)
+            val secondAnswer = await { it.phase == Phase.ANSWER }
+            engine.grade(secondAnswer.presentationId, Rating.EASY)
+            val third = await { it.phase == Phase.QUESTION && it.presentationId != second.presentationId }
+            assertEquals(1, third.easy)
+            val easyReview = checkNotNull(db.reviewDao().byPresentation(secondAnswer.presentationId!!))
+            assertEquals(Rating.EASY.value, easyReview.rating)
+            assertEquals(secondAnswer.ratingIntervals.getValue(Rating.EASY).due, easyReview.dueAfter)
+            assertEquals(1, db.sessionDao().get()?.hardCount)
+            assertEquals(1, db.sessionDao().get()?.easyCount)
+        } finally {
+            settings.setFourRatingsEnabled(previousSettings.fourRatingsEnabled)
+            settings.setSideButtonsEnabled(previousSettings.sideButtonsEnabled)
+            settings.setVolumeKeyAction(VolumeKeyGesture.UP_PRESS, previousSettings.volumeKeys.upPress)
+        }
     }
 
     @Test
@@ -367,7 +558,46 @@ class SessionEngineTest {
             restarted.state.first { it.phase == Phase.ANSWER }
         }
         assertEquals(question.presentationId, resumed.presentationId)
-        assertTrue(restartedPlayer.playCount > 0)
+        withTimeout(10_000) {
+            while (restartedPlayer.playCount == 0) delay(5)
+        }
+    }
+
+    @Test
+    fun processDeathRestoresEachUnpausedSideWithoutAutomaticallyPlayingIt() = runBlocking {
+        for (side in Side.entries) {
+            engine.startSession()
+            val question = await { it.phase == Phase.QUESTION }
+            val beforeDeath = if (side == Side.ANSWER) {
+                engine.reveal(question.presentationId)
+                await { it.phase == Phase.ANSWER }
+            } else {
+                question
+            }
+            assertFalse(db.sessionDao().get()!!.paused)
+            engine.detachPlayer()
+
+            val restartedPlayer = FakePlayer()
+            val restarted = SessionEngine(db, settings, audio, scope) { now }
+            restarted.attachPlayer(restartedPlayer)
+            restarted.startSession()
+            val restored = withTimeout(10_000) { restarted.state.first { it.phase == Phase.PAUSED } }
+            assertEquals(side, restored.side)
+            assertEquals(beforeDeath.presentationId, restored.presentationId)
+            assertNotEquals(beforeDeath.controlId, restored.controlId)
+            assertEquals(0, restartedPlayer.playCount)
+
+            restarted.resumeSession()
+            val resumed = withTimeout(10_000) { restarted.state.first { it.active && !it.paused } }
+            assertEquals(side, resumed.side)
+            assertEquals(beforeDeath.presentationId, resumed.presentationId)
+            assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+            restarted.finishSession()
+            withTimeout(10_000) { restarted.state.first { it.phase == Phase.FINISHED } }
+            restarted.detachPlayer()
+            engine = SessionEngine(db, settings, audio, scope) { now }
+            engine.attachPlayer(FakePlayer())
+        }
     }
 
     @Test
@@ -461,6 +691,7 @@ class SessionEngineTest {
 
             engine.resumeSession()
             val resumedAnswer = await { it.phase == Phase.ANSWER }
+            engine.onHardwareKey(VolumeKeyGesture.DOWN_PRESS, answer)
             engine.onHardwareKey(VolumeKeyGesture.UP_PRESS, resumedAnswer)
             val next = await { it.phase == Phase.QUESTION && it.presentationId != answer.presentationId }
             assertEquals(1, next.good)

@@ -11,6 +11,7 @@ import com.ankibackground.data.AppSettings
 import com.ankibackground.data.Side
 import com.ankibackground.audio.TtsManager
 import com.ankibackground.session.StoredSessionAudio
+import com.ankibackground.srs.StudyDay
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -18,6 +19,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -30,6 +32,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.time.LocalDate
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -273,6 +278,207 @@ class ApkgImportRobolectricTest {
         }
     }
 
+    @Test
+    fun importsSchedulingAndDeckPresetsFromEachActualDeck() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val reviewDate = LocalDate.parse("2024-01-02")
+        val reviewAt = Instant.parse("2024-01-02T18:00:00Z").toEpochMilli()
+        val learningDue = Instant.parse("2024-01-04T18:03:00Z").epochSecond
+        val archive = createScheduledArchive(context) { db ->
+            db.execSQL("INSERT INTO cards VALUES (1, 1, 0, 10, 9, 2, 2, 9, 2200, 2, 1, 0, 0, 0, ?)",
+                arrayOf("""{"s":8.6,"d":5.3}"""))
+            db.execSQL("INSERT INTO cards VALUES (2, 2, 0, 10, 2, 0, -1, 0, 0, 0, 0, 0, 0, 0, '')")
+            // The currently filtered card belongs to its home deck and uses its original due.
+            db.execSQL(
+                "INSERT INTO cards VALUES (3, 3, 0, 30, -100001, 1, 1, 0, 0, 1, 0, 1002, ?, 20, '')",
+                arrayOf(learningDue)
+            )
+            db.execSQL("INSERT INTO cards VALUES (4, 4, 0, 20, 7, 3, 3, 5, 2300, 3, 2, 1, 0, 0, '')")
+            db.execSQL("INSERT INTO cards VALUES (5, 5, 0, 20, 5, 0, -2, 0, 0, 0, 0, 0, 0, 0, '')")
+            db.execSQL("INSERT INTO revlog VALUES (?, 1, 1, 0, -60, 0, 2000)", arrayOf(reviewAt))
+            db.execSQL("INSERT INTO revlog VALUES (?, 1, 3, 0, 9, 630, 4000)", arrayOf(reviewAt + 60_000))
+            db.execSQL("INSERT INTO revlog VALUES (?, 1, 0, 4, 11, 0, 0)", arrayOf(reviewAt + 90_000))
+        }
+        try {
+            val importer = ApkgImporter(context, db, AudioAssetStore(context), this)
+            val result = importer.import(Uri.fromFile(archive), archive.name)
+            assertEquals(5, result.inserted)
+            assertEquals(2, result.deckCount)
+
+            val german = checkNotNull(db.importDao().getActiveDeck())
+            val listening = checkNotNull(db.importDao().deckById(20))
+            assertEquals("German", german.name)
+            assertEquals(2, german.cardCount)
+            assertEquals(3, listening.cardCount)
+            assertEquals(5, german.dailyNewLimit)
+            assertEquals(8, listening.dailyNewLimit)
+            assertEquals(85, german.desiredRetentionPercent)
+            assertEquals(92, listening.desiredRetentionPercent)
+            assertNotNull(listening.fsrsWeights)
+            assertEquals("1 10", german.learningSteps)
+            assertEquals("0.5 3 12", listening.learningSteps)
+            assertEquals("", german.relearningSteps)
+            assertEquals("12", listening.relearningSteps)
+            assertNull(db.importDao().deckById(30))
+            assertEquals(0, db.cardDao().newCount())
+
+            val review = checkNotNull(db.cardDao().bySourceKey("scheduled-1:0"))
+            assertEquals(2, review.fsrsState)
+            assertEquals(2, review.reps)
+            assertEquals(1, review.lapses)
+            assertEquals(8.6, review.stability!!, 0.0001)
+            assertEquals(5.3, review.difficulty!!, 0.0001)
+            assertEquals(StudyDay.startsAt(reviewDate.plusDays(9)), review.due)
+            assertEquals(reviewAt + 60_000, review.lastReview)
+            assertEquals(StudyDay.key(reviewAt), review.introducedOn)
+            val first = checkNotNull(db.reviewDao().byPresentation("anki:${review.sourceKey}:$reviewAt"))
+            val second = checkNotNull(db.reviewDao().byPresentation("anki:${review.sourceKey}:${reviewAt + 60_000}"))
+            assertTrue(first.wasNew)
+            assertFalse(second.wasNew)
+            assertEquals(reviewAt - 2_000, first.presentedAt)
+            assertEquals(reviewAt + 60_000, first.dueAfter)
+            assertEquals(3, second.rating)
+            assertEquals(2, db.reviewDao().countBetween(reviewAt, reviewAt + 100_000))
+
+            val suspended = checkNotNull(db.cardDao().bySourceKey("scheduled-2:0"))
+            assertTrue(suspended.suspended)
+            assertEquals(0, suspended.fsrsState)
+            val learning = checkNotNull(db.cardDao().bySourceKey("scheduled-3:0"))
+            assertEquals(1, learning.fsrsState)
+            assertEquals(1, learning.fsrsStep)
+            assertEquals(20L, learning.deckId)
+            assertEquals(learningDue * 1_000L, learning.due)
+            val relearning = checkNotNull(db.cardDao().bySourceKey("scheduled-4:0"))
+            assertEquals(3, relearning.fsrsState)
+            assertEquals(0, relearning.fsrsStep)
+            assertEquals(StudyDay.startsAt(reviewDate.plusDays(7)), relearning.due)
+            assertNotNull(relearning.stability)
+
+            db.importDao().setQueueOptions(10, "6 7", "9", 10, "NEW_FIRST")
+            val local = review.copy(reps = 8, due = review.due + 123_456, stability = 12.0)
+            db.cardDao().update(local)
+            val rerun = importer.import(Uri.fromFile(archive), archive.name)
+            assertEquals(0, rerun.inserted)
+            assertEquals(5, rerun.updated)
+            val saved = checkNotNull(db.cardDao().byId(review.id))
+            assertEquals(local.copy(updatedAt = saved.updatedAt), saved)
+            assertEquals(2, db.reviewDao().countBetween(reviewAt, reviewAt + 100_000))
+            assertEquals("6 7", db.importDao().deckById(10)?.learningSteps)
+            assertEquals("9", db.importDao().deckById(10)?.relearningSteps)
+
+            val move = createScheduledArchive(context) { db ->
+                db.execSQL("INSERT INTO cards VALUES (1, 1, 0, 20, 35, 2, 2, 34, 2200, 3, 1, 0, 0, 0, '')")
+                db.execSQL("INSERT INTO revlog VALUES (?, 1, 4, 1, 34, 2200, 4000)", arrayOf(reviewAt + 95_000))
+            }
+            try {
+                importer.import(Uri.fromFile(move), move.name)
+                val moved = checkNotNull(db.cardDao().byId(review.id))
+                assertEquals(local.copy(deckId = 20, updatedAt = moved.updatedAt), moved)
+                assertEquals(1, db.importDao().deckById(10)?.cardCount)
+                assertEquals(4, db.importDao().deckById(20)?.cardCount)
+                assertEquals(3, db.reviewDao().countBetween(reviewAt, reviewAt + 100_000))
+            } finally {
+                move.delete()
+            }
+        } finally {
+            db.close()
+            archive.delete()
+        }
+    }
+
+    @Test
+    fun removesScratchFilesAndNewRecordingsWhenDiskFillsDuringImport() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val olderArchive = createArchive(context, listOf(FixtureCard("saved", "kept.mp3", null)),
+            mapOf("kept.mp3" to "already stored"))
+        val archive = createArchive(context, listOf(FixtureCard("failed", "fresh.mp3", "next.mp3")),
+            mapOf("fresh.mp3" to "new recording", "next.mp3" to "needs more space"))
+        try {
+            val store = AudioAssetStore(context)
+            val importer = ApkgImporter(context, db, store, this)
+            importer.import(Uri.fromFile(olderArchive), null)
+            val previous = store.mediaDir.listFiles()!!.toSet()
+            var mediaChecks = 0
+
+            val constrained = ApkgImporter(context, db, store, this) { directory ->
+                if (directory == store.mediaDir && ++mediaChecks > 1) 0L else Long.MAX_VALUE
+            }
+            val failure = runCatching { constrained.import(Uri.fromFile(archive), null) }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            assertTrue(failure?.message.orEmpty().contains("not enough free storage"))
+            assertEquals("FAILED", db.importDao().get()?.status)
+            assertEquals(1, db.cardDao().count())
+            assertEquals(previous, store.mediaDir.listFiles()?.toSet())
+            assertTrue(context.cacheDir.listFiles().orEmpty().none { it.name.startsWith("apkg-import-") })
+
+            val preflight = ApkgImporter(context, db, store, this) { 0L }
+            assertTrue(runCatching { preflight.import(Uri.fromFile(archive), null) }.isFailure)
+            assertTrue(context.cacheDir.listFiles().orEmpty().none { it.name.startsWith("apkg-import-") })
+
+            val retried = importer.import(Uri.fromFile(archive), null)
+            assertEquals(1, retried.inserted)
+            assertEquals(2, db.cardDao().count())
+        } finally {
+            db.close()
+            olderArchive.delete()
+            archive.delete()
+        }
+    }
+
+    private fun createScheduledArchive(context: Context, initCards: (SQLiteDatabase) -> Unit): File {
+        val collection = File.createTempFile("collection-", ".sqlite", context.cacheDir)
+        try {
+            SQLiteDatabase.openOrCreateDatabase(collection, null).use { db ->
+                db.execSQL("CREATE TABLE notes (id INTEGER, guid TEXT, flds TEXT)")
+                db.execSQL(
+                    """CREATE TABLE cards (
+                        id INTEGER, nid INTEGER, ord INTEGER, did INTEGER, due INTEGER, type INTEGER,
+                        queue INTEGER, ivl INTEGER, factor INTEGER, reps INTEGER, lapses INTEGER,
+                        left INTEGER, odue INTEGER, odid INTEGER, data TEXT
+                    )"""
+                )
+                db.execSQL("CREATE TABLE col (crt INTEGER, conf TEXT, decks TEXT, dconf TEXT)")
+                db.execSQL(
+                    "INSERT INTO col VALUES (?, ?, ?, ?)",
+                    arrayOf(
+                        Instant.parse("2024-01-02T07:00:00Z").epochSecond,
+                        """{"creationOffset":0,"schedVer":2}""",
+                        """{"10":{"name":"German","conf":1,"newLimit":5,"desiredRetention":85},
+                            "20":{"name":"German::Listening","conf":2},"30":{"name":"Filtered","dyn":1}}""",
+                        """{"1":{"new":{"delays":[1,10],"perDay":20},"lapse":{"delays":[]}},
+                            "2":{"new":{"delays":[0.5,3,12],"perDay":8},"lapse":{"delays":[12]},
+                                "desiredRetention":0.92,
+                                "fsrsParams6":[0.212,1.2931,2.3065,8.2956,6.4133,0.8334,3.0194,0.001,
+                                    1.8722,0.1666,0.796,1.4835,0.0614,0.2629,1.6483,0.6014,1.8729,
+                                    0.5425,0.0912,0.0658,0.1542]}}"""
+                    )
+                )
+                db.execSQL(
+                    "CREATE TABLE revlog (id INTEGER, cid INTEGER, ease INTEGER, type INTEGER, " +
+                        "ivl INTEGER, factor INTEGER, time INTEGER)"
+                )
+                for (id in 1..5) {
+                    val fields = MutableList(14) { "" }
+                    fields[0] = id.toString()
+                    fields[1] = "haben"
+                    fields[7] = "to have"
+                    fields[10] = "Ich habe Zeit."
+                    fields[11] = "I have time."
+                    db.execSQL(
+                        "INSERT INTO notes VALUES (?, ?, ?)",
+                        arrayOf(id, "scheduled-$id", fields.joinToString(DeckParser.FIELD_SEPARATOR.toString()))
+                    )
+                }
+                initCards(db)
+            }
+            return writeArchive(context, collection, emptyMap())
+        } finally {
+            collection.delete()
+        }
+    }
+
     private data class FixtureCard(val guid: String, val wordAudio: String?, val exampleAudio: String?)
 
     private fun createArchive(context: Context, cards: List<FixtureCard>, media: Map<String, String?>): File {
@@ -300,28 +506,32 @@ class ApkgImportRobolectricTest {
                 }
             }
 
-            val archive = File.createTempFile("fixture-", ".apkg", context.cacheDir)
-            ZipOutputStream(archive.outputStream()).use { zip ->
-                zip.putNextEntry(ZipEntry("collection.anki2"))
-                collection.inputStream().use { it.copyTo(zip) }
-                zip.closeEntry()
-                val names = JSONObject()
-                for ((index, entry) in media.entries.withIndex()) {
-                    val entryName = index.toString()
-                    names.put(entryName, entry.key)
-                    if (entry.value != null) {
-                        zip.putNextEntry(ZipEntry(entryName))
-                        zip.write(entry.value!!.toByteArray())
-                        zip.closeEntry()
-                    }
-                }
-                zip.putNextEntry(ZipEntry("media"))
-                zip.write(names.toString().toByteArray())
-                zip.closeEntry()
-            }
-            return archive
+            return writeArchive(context, collection, media)
         } finally {
             collection.delete()
         }
+    }
+
+    private fun writeArchive(context: Context, collection: File, media: Map<String, String?>): File {
+        val archive = File.createTempFile("fixture-", ".apkg", context.cacheDir)
+        ZipOutputStream(archive.outputStream()).use { zip ->
+            zip.putNextEntry(ZipEntry("collection.anki2"))
+            collection.inputStream().use { it.copyTo(zip) }
+            zip.closeEntry()
+            val names = JSONObject()
+            for ((index, entry) in media.entries.withIndex()) {
+                val entryName = index.toString()
+                names.put(entryName, entry.key)
+                if (entry.value != null) {
+                    zip.putNextEntry(ZipEntry(entryName))
+                    zip.write(entry.value!!.toByteArray())
+                    zip.closeEntry()
+                }
+            }
+            zip.putNextEntry(ZipEntry("media"))
+            zip.write(names.toString().toByteArray())
+            zip.closeEntry()
+        }
+        return archive
     }
 }

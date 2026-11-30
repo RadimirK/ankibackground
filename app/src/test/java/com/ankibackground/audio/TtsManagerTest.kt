@@ -28,7 +28,7 @@ import java.util.Locale
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], shadows = [ControlledTtsShadow::class])
 class TtsManagerTest {
     @Test
     fun checkReconnectsAfterEngineFailureAndFindsNewlyInstalledVoices() = withTts { manager ->
@@ -84,17 +84,19 @@ class TtsManagerTest {
         val context = RuntimeEnvironment.getApplication()
         val output = File(context.cacheDir, "synthesized.wav")
         val partial = File(context.cacheDir, "synthesized.wav.part")
-        engine.simulateSynthesizeToFileResult(TextToSpeech.ERROR_NOT_INSTALLED_YET)
-        val failure = manager.synthesize("test", Locale.US, "english-requested", 1f, output)
+        val failing = async { manager.synthesize("test", Locale.US, "english-requested", 1f, output) }
+        ControlledTtsShadow.clips.receive().fail(TextToSpeech.ERROR_NOT_INSTALLED_YET)
+        val failure = failing.await()
         assertTrue(failure.isFailure)
         assertTrue(failure.exceptionOrNull()?.message.orEmpty().contains("download"))
         assertFalse(output.exists())
         assertFalse(partial.exists())
 
-        engine.simulateSynthesizeToFileResult(TextToSpeech.SUCCESS)
-        manager.synthesize("test", Locale.US, "english-requested", 1f, output).getOrThrow()
+        val succeeding = async { manager.synthesize("test", Locale.US, "english-requested", 1f, output) }
+        ControlledTtsShadow.clips.receive().complete()
+        succeeding.await().getOrThrow()
         assertEquals("english-requested", engine.currentVoice.name)
-        assertTrue(output.length() > 0L)
+        assertTrue(output.isValidWav())
         assertFalse(partial.exists())
     }
 
