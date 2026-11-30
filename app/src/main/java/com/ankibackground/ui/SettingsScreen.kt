@@ -37,7 +37,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -47,13 +46,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankibackground.audio.TtsState
+import com.ankibackground.data.VolumeKeyAction
+import com.ankibackground.data.VolumeKeyGesture
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -64,24 +62,11 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
     val voiceCheckStatus by viewModel.voiceCheckStatus.collectAsStateWithLifecycle()
     val prep by viewModel.prepProgress.collectAsStateWithLifecycle()
     val library by viewModel.library.collectAsStateWithLifecycle()
+    val decks by viewModel.decks.collectAsStateWithLifecycle(initialValue = emptyList())
     val context = LocalContext.current
 
-    var serviceEnabled by remember { mutableStateOf(isVolumeKeyServiceEnabled(context)) }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                serviceEnabled = isVolumeKeyServiceEnabled(context)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+    val serviceEnabled = volumeKeyServiceEnabled()
 
-    var dailyLimit by remember { mutableFloatStateOf(settings.dailyNewLimit.toFloat()) }
-    LaunchedEffect(settings.dailyNewLimit) {
-        dailyLimit = settings.dailyNewLimit.toFloat()
-    }
     var rate by remember { mutableFloatStateOf(settings.ttsRate) }
     LaunchedEffect(settings.ttsRate) { rate = settings.ttsRate }
     val audioManager = remember { context.getSystemService(AudioManager::class.java) }
@@ -108,21 +93,36 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
-                SettingsSection("Study") {
-                    Text("New cards per day: ${dailyLimit.roundToInt()}", fontWeight = FontWeight.Medium)
-                    Slider(
-                        value = dailyLimit,
-                        onValueChange = { dailyLimit = it },
-                        onValueChangeFinished = { viewModel.setDailyNewLimit(dailyLimit.roundToInt()) },
-                        valueRange = 0f..100f,
-                        steps = 19
+            if (decks.size > 1) {
+                item {
+                    DeckSelector(
+                        decks, library.deck?.id,
+                        enabled = !library.sessionActive && !library.importing && !prep.status.working,
+                        onSelect = { viewModel.selectDeck(it) }
                     )
-                    Text(
-                        "The limit is shared across sessions and counted by local study date.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                }
+            }
+            library.deck?.let { deck ->
+                item(key = "deck-${deck.id}") {
+                    SettingsSection("Study · ${deck.name}") {
+                        DeckStudySettings(
+                            deck = deck,
+                            defaultNewLimit = settings.dailyNewLimit,
+                            onSaveStudySettings = { limit, retention ->
+                                viewModel.setStudySettings(deck.id, limit, retention)
+                            },
+                            onSaveWeights = { viewModel.setFsrsWeights(deck.id, it) }
+                        )
+                        val sourceLanguage by remember(deck.id) {
+                            viewModel.observeDeckSourceLanguage(deck.id)
+                        }.collectAsStateWithLifecycle(null)
+                        PlaybackOrderSettings(
+                            deck = deck,
+                            sourceLanguage = sourceLanguage,
+                            enabled = !library.importing && !library.sessionActive,
+                            onApply = { viewModel.setPlaybackOrder(deck.id, it) }
+                        )
+                    }
                 }
             }
             item {
@@ -133,9 +133,9 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("Play example sentences", fontWeight = FontWeight.Medium)
+                            Text("Play example sentences by default", fontWeight = FontWeight.Medium)
                             Text(
-                                "After the word in MvJ Kaishi and after the definitions in DE1K.",
+                                "Applies to decks using their default playback order.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -323,6 +323,11 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                     ) {
                         Text("Open accessibility settings")
                     }
+                    VolumeKeyGesture.entries.forEach { gesture ->
+                        VolumeKeyActionMenu(gesture, settings.volumeKeys[gesture]) { action ->
+                            viewModel.setVolumeKeyAction(gesture, action)
+                        }
+                    }
                     Text(
                         "Screen-off key delivery depends on the phone model. Verify it on the target " +
                             "device with a locked screen.",
@@ -333,7 +338,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
             }
             item {
                 SettingsSection("About") {
-                    Text("Scheduler: FSRS-6, desired retention 90%", fontWeight = FontWeight.Medium)
+                    Text("Scheduler: FSRS-6", fontWeight = FontWeight.Medium)
                     Text(
                         "Implementation: io.github.open-spaced-repetition:fsrs:1.0.0. " +
                             "“Remembered” maps to Good, “forgot” maps to Again. Fuzzing is disabled " +
@@ -342,13 +347,44 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        "Anki Background 1.0.0 · single deck, offline-first",
+                        "Anki Background · offline study",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VolumeKeyActionMenu(
+    gesture: VolumeKeyGesture,
+    selected: VolumeKeyAction,
+    onSelect: (VolumeKeyAction) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+        OutlinedTextField(
+            value = selected.label,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text(gesture.label) },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
+            modifier = Modifier.menuAnchor().fillMaxWidth()
+        )
+        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            VolumeKeyAction.entries.forEach { action ->
+                DropdownMenuItem(
+                    text = { Text(action.label) },
+                    onClick = {
+                        onSelect(action)
+                        expanded = false
+                    }
+                )
+            }
         }
     }
 }

@@ -139,7 +139,7 @@ fun LibraryScreen(
 }
 
 @Composable
-private fun DeckSelector(
+internal fun DeckSelector(
     decks: List<DeckEntity>,
     activeDeckId: Long?,
     enabled: Boolean,

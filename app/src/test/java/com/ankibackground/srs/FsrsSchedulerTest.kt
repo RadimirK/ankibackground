@@ -4,6 +4,7 @@ import com.ankibackground.data.CardEntity
 import io.github.openspacedrepetition.Rating
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FsrsSchedulerTest {
@@ -110,5 +111,38 @@ class FsrsSchedulerTest {
         assertEquals(0.9, FsrsScheduler.DESIRED_RETENTION, 0.0)
         assertEquals("FSRS-6", FsrsScheduler.ALGORITHM)
         assertEquals("io.github.open-spaced-repetition:fsrs:1.0.0", FsrsScheduler.IMPLEMENTATION)
+    }
+
+    @Test
+    fun raisingDesiredRetentionShortensTheNextReviewInterval() {
+        val reviewCard = card(
+            state = 2,
+            stability = 20.0,
+            difficulty = 5.0,
+            due = t0,
+            lastReview = t0 - 20L * 24 * 60 * 60 * 1000,
+            reps = 4
+        )
+        val default = FsrsScheduler.schedule(reviewCard, Rating.GOOD, t0)
+        val higherRetention = FsrsScheduler.schedule(reviewCard, Rating.GOOD, t0, desiredRetentionPercent = 97)
+        assertTrue(higherRetention.due < default.due)
+        assertEquals(default.stability, higherRetention.stability)
+    }
+
+    @Test
+    fun customWeightsAreValidatedAndUsedToSchedule() {
+        val weights = "[0.212, 1.2931, 7.5, 8.2956, 6.4133, 0.8334, 3.0194, 0.001, 1.8722, 0.1666, " +
+            "0.796, 1.4835, 0.0614, 0.2629, 1.6483, 0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542]"
+        val parsed = FsrsWeights.parse(weights).getOrThrow()
+        assertEquals(parsed, FsrsWeights.parse(parsed.joinToString("\n")).getOrThrow())
+        assertTrue(FsrsWeights.parse("1, 2, 3").isFailure)
+        assertTrue(FsrsWeights.parse(weights.replace("7.5", "NaN")).isFailure)
+        val invalidDecay = weights.replace("0.1542", "0")
+        assertTrue(FsrsWeights.parse(invalidDecay).isFailure)
+        assertEquals(7.5, FsrsScheduler.schedule(card(), Rating.GOOD, t0, fsrsWeights = weights).stability)
+        assertEquals(
+            FsrsScheduler.schedule(card(), Rating.GOOD, t0),
+            FsrsScheduler.schedule(card(), Rating.GOOD, t0, fsrsWeights = invalidDecay)
+        )
     }
 }

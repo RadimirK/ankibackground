@@ -214,17 +214,15 @@ class ApkgImporter(
                     }
                     _state.value = ImportProgress(running = true, message = "Finishing import…")
                     val count = db.cardDao().countForDeck(deckInfo.id)
-                    db.importDao().putDeck(
-                        DeckEntity(
-                            id = deckInfo.id,
-                            name = deckInfo.name,
-                            cardCount = count,
-                            archiveName = archiveName,
-                            importedAt = now
-                        )
+                    val imports = db.importDao()
+                    val existingDeck = imports.deckById(deckInfo.id)
+                    imports.putDeck(
+                        existingDeck?.copy(
+                            name = deckInfo.name, cardCount = count, archiveName = archiveName, importedAt = now
+                        ) ?: DeckEntity(deckInfo.id, deckInfo.name, count, archiveName, now)
                     )
-                    db.importDao().selectDeck(deckInfo.id, now)
-                    db.importDao().put(
+                    imports.selectDeck(deckInfo.id, now)
+                    imports.put(
                         ImportStateEntity(
                             status = "DONE",
                             archiveName = archiveName,

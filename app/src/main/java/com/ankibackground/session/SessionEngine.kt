@@ -2,14 +2,18 @@ package com.ankibackground.session
 
 import androidx.room.withTransaction
 import com.ankibackground.audio.AudioPlayer
+import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.DEFAULT_DESIRED_RETENTION_PERCENT
 import com.ankibackground.data.JsonCodec
 import com.ankibackground.data.ReviewEntity
 import com.ankibackground.data.SessionStateEntity
 import com.ankibackground.data.SettingsRepository
 import com.ankibackground.data.Side
+import com.ankibackground.data.VolumeKeyAction
+import com.ankibackground.data.VolumeKeyGesture
 import com.ankibackground.srs.FsrsScheduler
 import com.ankibackground.srs.QueuePolicy
 import com.ankibackground.srs.StudyDay
@@ -65,6 +69,7 @@ class SessionEngine internal constructor(
     private val mutex = Mutex()
     private var player: AudioPlayer? = null
     private var currentCard: CardEntity? = null
+    private var playbackOrder: PlaybackOrder? = null
 
     @Volatile
     private var cachedSettings = AppSettings()
@@ -102,7 +107,7 @@ class SessionEngine internal constructor(
                 markFinishedLocked(row, "The current card is no longer in the deck.")
                 return@command
             }
-            currentCard = card
+            useCard(card)
             val side = if (row.side == Side.ANSWER.name) Side.ANSWER else Side.QUESTION
             val pausedRow = row.copy(paused = true)
             db.sessionDao().put(pausedRow)
@@ -153,37 +158,35 @@ class SessionEngine internal constructor(
         pauseLocked("Headphones disconnected. Tap Resume to continue this side.")
     }
 
-    fun acceptsHardwareKeys(): Boolean {
+    fun acceptsHardwareKeys(): Boolean = hardwareKeyTarget() != null
+
+    internal fun hardwareKeyTarget(): SessionSnapshot? = hardwareKeyTarget(cachedSettings)
+
+    private fun hardwareKeyTarget(settings: AppSettings): SessionSnapshot? {
         val snapshot = _state.value
-        return cachedSettings.sideButtonsEnabled &&
-            snapshot.active &&
-            (snapshot.phase == Phase.QUESTION ||
-                snapshot.phase == Phase.ANSWER ||
-                snapshot.phase == Phase.PAUSED)
+        return snapshot.takeIf {
+            settings.sideButtonsEnabled && it.active &&
+                (it.phase == Phase.QUESTION || it.phase == Phase.ANSWER || it.phase == Phase.PAUSED)
+        }
     }
 
-    /**
-     * Returns true when the event was consumed. Outside an active session it returns false so the
-     * system keeps normal volume-key behaviour.
-     */
-    fun onHardwareKey(volumeUp: Boolean): Boolean {
-        if (!acceptsHardwareKeys()) return false
-        scope.launch {
-            mutex.withLock {
-                val snapshot = _state.value
-                if (!snapshot.active) return@withLock
-                when (snapshot.phase) {
-                    Phase.PAUSED -> if (volumeUp) resumeLocked()
-                    Phase.QUESTION -> if (volumeUp) revealLocked(snapshot.presentationId)
-                    Phase.ANSWER -> gradeLocked(
-                        snapshot.presentationId,
-                        if (volumeUp) Rating.GOOD else Rating.AGAIN
-                    )
-                    else -> Unit
-                }
-            }
+    internal fun onHardwareKey(gesture: VolumeKeyGesture, expected: SessionSnapshot) = command {
+        val settings = cachedSettings
+        val snapshot = hardwareKeyTarget(settings) ?: return@command
+        // A gesture belongs to the card and side that were open when the key went down.
+        if (snapshot.presentationId != expected.presentationId ||
+            snapshot.phase != expected.phase || snapshot.side != expected.side
+        ) return@command
+
+        when (settings.volumeKeys[gesture].forPhase(snapshot.phase)) {
+            VolumeKeyAction.REVEAL -> revealLocked(snapshot.presentationId)
+            VolumeKeyAction.GOOD -> gradeLocked(snapshot.presentationId, Rating.GOOD)
+            VolumeKeyAction.AGAIN -> gradeLocked(snapshot.presentationId, Rating.AGAIN)
+            VolumeKeyAction.REPLAY -> playSide(snapshot.side)
+            VolumeKeyAction.PAUSE -> pauseLocked(null)
+            VolumeKeyAction.RESUME -> resumeLocked()
+            VolumeKeyAction.ADVANCE, VolumeKeyAction.NONE -> Unit
         }
-        return true
     }
 
     private fun command(block: suspend () -> Unit) {
@@ -194,10 +197,10 @@ class SessionEngine internal constructor(
         val now = System.currentTimeMillis()
         val today = StudyDay.key(now)
         val currentSettings = settings.current()
-        val newCardLimit = currentSettings.dailyNewLimit
         var waitingForAudio = false
         val (first, row) = db.withTransaction {
             val cards = db.cardDao()
+            val newCardLimit = db.importDao().getActiveDeck()?.dailyNewLimit ?: currentSettings.dailyNewLimit
             val signature = audio.currentSignature(currentSettings)
             val card = QueuePolicy.next(cards, now, today, newCardLimit, signature)
             val session = if (card == null) {
@@ -233,7 +236,7 @@ class SessionEngine internal constructor(
             return
         }
 
-        currentCard = first
+        useCard(first)
         _state.value = snapshotFor(
             card = first,
             phase = Phase.QUESTION,
@@ -257,7 +260,7 @@ class SessionEngine internal constructor(
             )
             return
         }
-        currentCard = card
+        useCard(card)
         val row = db.sessionDao().get()?.copy(paused = false)
         if (row != null) db.sessionDao().put(row)
         val phase = if (snapshot.side == Side.ANSWER) Phase.ANSWER else Phase.QUESTION
@@ -294,30 +297,11 @@ class SessionEngine internal constructor(
         val now = System.currentTimeMillis()
         val today = StudyDay.key(now)
         val currentSettings = settings.current()
-        val newCardLimit = currentSettings.dailyNewLimit
         val row = db.sessionDao().get() ?: return
         if (row.presentationId != snapshot.presentationId || row.side != Side.ANSWER.name) return
+        val reviewedPresentation = row.presentationId ?: return
 
-        val scheduled = FsrsScheduler.schedule(card, rating, now)
         val wasNew = card.isNew
-        val review = ReviewEntity(
-            presentationId = row.presentationId ?: return,
-            cardId = card.id,
-            cardSourceKey = card.sourceKey,
-            presentedAt = row.presentationStartedAt,
-            ratedAt = now,
-            rating = if (rating == Rating.GOOD) 3 else 1,
-            wasNew = wasNew,
-            studyDay = today,
-            stateBefore = card.fsrsState,
-            stateAfter = scheduled.state,
-            stabilityBefore = card.stability,
-            stabilityAfter = scheduled.stability,
-            difficultyBefore = card.difficulty,
-            difficultyAfter = scheduled.difficulty,
-            dueBefore = card.due,
-            dueAfter = scheduled.due
-        )
 
         var nextCard: CardEntity? = null
         var nextPresentationId: String? = null
@@ -326,6 +310,35 @@ class SessionEngine internal constructor(
         var waitingForAudio = false
 
         db.withTransaction {
+            val decks = db.importDao()
+            val activeDeck = decks.getActiveDeck()
+            val cardDeck = if (activeDeck?.id == card.deckId) activeDeck else decks.deckById(card.deckId)
+            val newCardLimit = activeDeck?.dailyNewLimit ?: currentSettings.dailyNewLimit
+            val scheduled = FsrsScheduler.schedule(
+                card = card,
+                rating = rating,
+                nowMillis = now,
+                desiredRetentionPercent = cardDeck?.desiredRetentionPercent ?: DEFAULT_DESIRED_RETENTION_PERCENT,
+                fsrsWeights = cardDeck?.fsrsWeights
+            )
+            val review = ReviewEntity(
+                presentationId = reviewedPresentation,
+                cardId = card.id,
+                cardSourceKey = card.sourceKey,
+                presentedAt = row.presentationStartedAt,
+                ratedAt = now,
+                rating = if (rating == Rating.GOOD) 3 else 1,
+                wasNew = wasNew,
+                studyDay = today,
+                stateBefore = card.fsrsState,
+                stateAfter = scheduled.state,
+                stabilityBefore = card.stability,
+                stabilityAfter = scheduled.stability,
+                difficultyBefore = card.difficulty,
+                difficultyAfter = scheduled.difficulty,
+                dueBefore = card.due,
+                dueAfter = scheduled.due
+            )
             val inserted = db.reviewDao().insert(review)
             if (inserted == -1L) return@withTransaction
             committed = true
@@ -390,7 +403,7 @@ class SessionEngine internal constructor(
 
         player?.stop()
         if (nextCard != null && nextRow != null) {
-            currentCard = nextCard
+            useCard(nextCard!!)
             _state.value = snapshotFor(
                 card = nextCard!!,
                 phase = Phase.QUESTION,
@@ -471,6 +484,13 @@ class SessionEngine internal constructor(
         )
     }
 
+    private suspend fun useCard(card: CardEntity) {
+        if (currentCard?.deckId != card.deckId) {
+            playbackOrder = PlaybackOrder.decode(db.importDao().deckById(card.deckId)?.playbackOrder)
+        }
+        currentCard = card
+    }
+
     private fun playSide(side: Side) {
         val card = currentCard ?: return
         val audioPlayer = player
@@ -480,7 +500,7 @@ class SessionEngine internal constructor(
             )
             return
         }
-        val files = audio.filesForSide(card, side, cachedSettings.playExamples)
+        val files = audio.filesForSide(card, side, cachedSettings.playExamples, playbackOrder)
         if (files.isEmpty()) {
             _state.value = _state.value.copy(
                 message = if (side == Side.QUESTION) {

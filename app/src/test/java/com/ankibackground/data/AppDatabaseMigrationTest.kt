@@ -51,7 +51,7 @@ class AppDatabaseMigrationTest {
             }
 
             val db = Room.databaseBuilder(context, AppDatabase::class.java, databaseName)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
             try {
                 val cards = db.cardDao()
@@ -72,6 +72,40 @@ class AppDatabaseMigrationTest {
                 assertNull(migrated.explanationAudioPath)
                 assertEquals(42L, db.reviewDao().byPresentation("presentation")?.cardId)
                 assertEquals(DeckEntity(1, "German", 1, "german.apkg", 100), db.importDao().getActiveDeck())
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun migrationFromVersionTwoPreservesSelectedDeckAndUsesDefaultStudySettings() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val databaseName = "migration-v2-test.db"
+        val schema = checkNotNull(javaClass.getResourceAsStream("/com.ankibackground.data.AppDatabase/2.json"))
+            .bufferedReader().use { JSONObject(it.readText()).getJSONObject("database") }
+
+        context.deleteDatabase(databaseName)
+        try {
+            context.openOrCreateDatabase(databaseName, 0, null).use { legacy ->
+                createLegacySchema(legacy, schema)
+                legacy.execSQL("INSERT INTO decks VALUES (1, 'German', 1, 'german.apkg', 100, 300)")
+                legacy.execSQL("INSERT INTO decks VALUES (2, 'Japanese', 1, 'japanese.apkg', 200, 0)")
+                legacy.version = 2
+            }
+            val db = Room.databaseBuilder(context, AppDatabase::class.java, databaseName)
+                .addMigrations(MIGRATION_2_3)
+                .build()
+            try {
+                val decks = db.importDao()
+                assertEquals(DeckEntity(1, "German", 1, "german.apkg", 100, 300), decks.getActiveDeck())
+                decks.setStudySettings(2, dailyNewLimit = 0, desiredRetentionPercent = 95)
+                assertEquals(0, decks.deckById(2)?.dailyNewLimit)
+                assertEquals(95, decks.deckById(2)?.desiredRetentionPercent)
+                assertNull(decks.deckById(1)?.dailyNewLimit)
+                assertEquals(90, decks.deckById(1)?.desiredRetentionPercent)
             } finally {
                 db.close()
             }
@@ -131,6 +165,10 @@ class AppDatabaseMigrationTest {
             assertNull(cards.nextPreparedDue(100, "old-voice", null))
             assertEquals(StudyCounts(1, 0, 1, 0, 1, 0, 1), cards.observeStudyCounts(100, day, null).first())
             assertEquals(listOf(japaneseCardId), cards.allForActiveDeck().map { it.id })
+            assertEquals(
+                StudyCounts(1, 1, 0, 1, 1, 1, 0),
+                cards.observeStudyCounts(100, day, "old-voice", deckId = 1).first()
+            )
 
             decks.selectDeck(1, selectedAt = 200)
             assertEquals(listOf(1L, 2L), decks.observeDecks().first().map { it.id })

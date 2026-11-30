@@ -19,8 +19,6 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material.icons.outlined.VolumeDown
-import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,6 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankibackground.data.Side
 import com.ankibackground.session.Phase
 import com.ankibackground.session.SessionSnapshot
+import com.ankibackground.session.hintsFor
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,6 +59,13 @@ fun SessionScreen(
     onBack: () -> Unit
 ) {
     val snapshot by viewModel.session.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val keyServiceEnabled = volumeKeyServiceEnabled()
+    val keyHints = if (settings.sideButtonsEnabled && keyServiceEnabled) {
+        settings.volumeKeys.hintsFor(snapshot.phase)
+    } else {
+        emptyList()
+    }
     var confirmFinish by remember { mutableStateOf(false) }
 
     BackHandler {
@@ -119,6 +125,7 @@ fun SessionScreen(
                 Phase.IDLE -> IdleContent(onStart = viewModel::startSession)
                 else -> ActiveContent(
                     snapshot = snapshot,
+                    keyHints = keyHints,
                     onReveal = viewModel::reveal,
                     onGood = viewModel::gradeGood,
                     onAgain = viewModel::gradeAgain,
@@ -158,6 +165,7 @@ fun SessionScreen(
 @Composable
 private fun ActiveContent(
     snapshot: SessionSnapshot,
+    keyHints: List<String>,
     onReveal: () -> Unit,
     onGood: () -> Unit,
     onAgain: () -> Unit,
@@ -281,10 +289,6 @@ private fun ActiveContent(
             ) {
                 Text("Reveal answer", style = MaterialTheme.typography.titleMedium)
             }
-            KeyHint(
-                up = "Volume ↑ reveals the answer",
-                down = "Volume ↓ keeps the question open"
-            )
         }
         else -> {
             Button(
@@ -297,9 +301,7 @@ private fun ActiveContent(
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
-                Icon(Icons.Outlined.VolumeUp, contentDescription = null)
-                Spacer(Modifier.size(8.dp))
-                Text("Good · volume ↑", style = MaterialTheme.typography.titleMedium)
+                Text("Good", style = MaterialTheme.typography.titleMedium)
             }
             Button(
                 onClick = onAgain,
@@ -311,14 +313,8 @@ private fun ActiveContent(
                     contentColor = MaterialTheme.colorScheme.onError
                 )
             ) {
-                Icon(Icons.Outlined.VolumeDown, contentDescription = null)
-                Spacer(Modifier.size(8.dp))
-                Text("Again · volume ↓", style = MaterialTheme.typography.titleMedium)
+                Text("Again", style = MaterialTheme.typography.titleMedium)
             }
-            KeyHint(
-                up = "Volume ↑ records Good and starts the next card",
-                down = "Volume ↓ records Again and starts the next card"
-            )
         }
     }
 
@@ -341,17 +337,18 @@ private fun ActiveContent(
             Text("Finish")
         }
     }
+
+    if (keyHints.isNotEmpty()) KeyHints(keyHints)
 }
 
 @Composable
-private fun KeyHint(up: String, down: String) {
+private fun KeyHints(hints: List<String>) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(up, style = MaterialTheme.typography.bodySmall)
-            Text(down, style = MaterialTheme.typography.bodySmall)
+            hints.forEach { hint -> Text(hint, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }

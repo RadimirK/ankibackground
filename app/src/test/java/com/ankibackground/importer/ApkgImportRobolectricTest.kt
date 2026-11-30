@@ -107,9 +107,13 @@ class ApkgImportRobolectricTest {
                 reps = 4
             )
             db.cardDao().update(prepared)
+            val weights = "0.212, 1.2931, 7.5, 8.2956, 6.4133, 0.8334, 3.0194, 0.001, 1.8722, 0.1666, " +
+                "0.796, 1.4835, 0.0614, 0.2629, 1.6483, 0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542"
+            db.importDao().setFsrsWeights(before.deckId, weights)
             importer.import(Uri.fromFile(initial), initial.name)
             val unchanged = checkNotNull(db.cardDao().byId(before.id))
             assertEquals(prepared.copy(updatedAt = unchanged.updatedAt), unchanged)
+            assertEquals(weights, db.importDao().deckById(before.deckId)?.fsrsWeights)
 
             val revision = createArchive(context, listOf(edited), mapOf(
                 wordName to "after", exampleName to "other"
@@ -247,8 +251,15 @@ class ApkgImportRobolectricTest {
             )
             db.cardDao().update(first.copy(word = "", sourceLanguage = "de", explanationAudioPath = null,
                 reps = 4, audioSignature = "obsolete"))
+            db.importDao().setStudySettings(first.deckId, dailyNewLimit = 7, desiredRetentionPercent = 85)
+            val customOrder = """{"question":["DEFINITIONS"],"answer":["WORD","EXAMPLE"]}"""
+            db.importDao().setPlaybackOrder(first.deckId, customOrder)
             val repeated = importer.import(Uri.fromFile(archive), archive.name)
             assertEquals(0, repeated.inserted)
+            val savedDeck = checkNotNull(db.importDao().getActiveDeck())
+            assertEquals(7, savedDeck.dailyNewLimit)
+            assertEquals(85, savedDeck.desiredRetentionPercent)
+            assertEquals(customOrder, savedDeck.playbackOrder)
             val repaired = checkNotNull(db.cardDao().byId(first.id))
             assertEquals(4, repaired.reps)
             assertEquals("私", repaired.word)

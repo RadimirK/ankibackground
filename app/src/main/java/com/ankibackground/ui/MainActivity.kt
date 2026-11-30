@@ -8,14 +8,18 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import com.ankibackground.session.SessionService
 import com.ankibackground.ui.theme.AnkiBackgroundTheme
 
 class MainActivity : ComponentActivity() {
@@ -43,17 +47,22 @@ class MainActivity : ComponentActivity() {
 private fun AppRoot() {
     val viewModel: AppViewModel = viewModel()
     val navController = rememberNavController()
-    val context = LocalContext.current
 
-    NavHost(navController = navController, startDestination = "library") {
+    NavHost(
+        navController = navController,
+        startDestination = "library",
+        modifier = Modifier.background(MaterialTheme.colorScheme.background),
+        enterTransition = { fadeIn(tween(durationMillis = 120, delayMillis = 70)) },
+        exitTransition = { fadeOut(tween(durationMillis = 70)) }
+    ) {
         composable("library") {
             LibraryScreen(
                 viewModel = viewModel,
                 onStartSession = {
-                    SessionService.start(context)
+                    viewModel.startSession()
                     navController.navigate("session")
                 },
-                onOpenSettings = { navController.navigate("settings") }
+                onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } }
             )
         }
         composable("session") {

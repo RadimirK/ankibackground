@@ -6,6 +6,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 const val RECORDED_AUDIO_SIGNATURE = "recorded-v1"
+const val DEFAULT_DESIRED_RETENTION_PERCENT = 90
 
 /**
  * A single imported card. Content fields are refreshed on re-import; all fsrs* fields and
@@ -66,7 +67,12 @@ data class DeckEntity(
     val cardCount: Int,
     val archiveName: String?,
     val importedAt: Long,
-    @ColumnInfo(defaultValue = "0") val selectedAt: Long = 0L
+    @ColumnInfo(defaultValue = "0") val selectedAt: Long = 0L,
+    val dailyNewLimit: Int? = null,
+    @ColumnInfo(defaultValue = "$DEFAULT_DESIRED_RETENTION_PERCENT")
+    val desiredRetentionPercent: Int = DEFAULT_DESIRED_RETENTION_PERCENT,
+    val fsrsWeights: String? = null,
+    val playbackOrder: String? = null
 )
 
 /**

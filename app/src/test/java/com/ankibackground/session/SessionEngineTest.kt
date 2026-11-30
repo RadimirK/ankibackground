@@ -3,16 +3,23 @@ package com.ankibackground.session
 import android.content.Context
 import androidx.room.Room
 import com.ankibackground.audio.AudioPlayer
+import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.SettingsRepository
 import com.ankibackground.data.Side
+import com.ankibackground.srs.FsrsScheduler
+import com.ankibackground.data.VolumeKeyAction
+import com.ankibackground.data.VolumeKeyBindings
+import com.ankibackground.data.VolumeKeyGesture
 import io.github.openspacedrepetition.Rating
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -41,11 +48,20 @@ class SessionEngineTest {
     @Volatile
     private var audioSignature: String? = "current-audio"
 
+    private val playedOrders = Channel<Pair<Side, PlaybackOrder?>>(Channel.UNLIMITED)
+
     private val audio = object : SessionAudio {
         override fun currentSignature(settings: AppSettings): String? = audioSignature
 
-        override fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean) =
-            listOf(File("test.mp3"))
+        override fun filesForSide(
+            card: CardEntity,
+            side: Side,
+            playExamples: Boolean,
+            order: PlaybackOrder?
+        ): List<File> {
+            playedOrders.trySend(side to order)
+            return listOf(File("test.mp3"))
+        }
 
         override fun finishFile(manual: Boolean, ttsRate: Float): File? = null
     }
@@ -128,6 +144,7 @@ class SessionEngineTest {
 
     @Test
     fun gradingANewCardAppliesTheDailyLimitBeforeAdvancing() = runBlocking {
+        db.importDao().putDeck(DeckEntity(1L, "First deck", 3, null, importedAt = 1L))
         val previousLimit = settings.current().dailyNewLimit
         settings.setDailyNewLimit(1)
         try {
@@ -152,6 +169,53 @@ class SessionEngineTest {
         } finally {
             settings.setDailyNewLimit(previousLimit)
         }
+    }
+
+    @Test
+    fun eachDeckUsesItsOwnDailyLimitAndRetention() = runBlocking {
+        val decks = db.importDao()
+        val cards = db.cardDao()
+        val first = requireNotNull(cards.bySourceKey("guid-1:0"))
+        val reviewCard = first.copy(
+            fsrsState = 2,
+            due = System.currentTimeMillis() - 1_000,
+            lastReview = System.currentTimeMillis() - 20L * 24 * 60 * 60 * 1000,
+            stability = 20.0,
+            difficulty = 5.0,
+            reps = 4
+        )
+        cards.update(reviewCard)
+        val otherCard = first.copy(id = 0, deckId = 2, sourceKey = "other-deck:0")
+        val otherCardId = cards.insert(otherCard)
+        decks.putDeck(
+            DeckEntity(1, "First deck", 3, null, importedAt = 2, dailyNewLimit = 0, desiredRetentionPercent = 97)
+        )
+        decks.putDeck(DeckEntity(2, "Second deck", 1, null, importedAt = 1, dailyNewLimit = 1))
+
+        engine.startSession()
+        val firstQuestion = await { it.phase == Phase.QUESTION }
+        assertEquals(first.id, firstQuestion.cardId)
+        engine.reveal(firstQuestion.presentationId)
+        val answer = await { it.phase == Phase.ANSWER }
+        engine.grade(answer.presentationId, Rating.GOOD)
+        await { it.phase == Phase.FINISHED && it.reviewed == 1 }
+        val review = checkNotNull(db.reviewDao().byPresentation(requireNotNull(answer.presentationId)))
+        val expected = FsrsScheduler.schedule(reviewCard, Rating.GOOD, review.ratedAt, desiredRetentionPercent = 97)
+        assertEquals(expected.due, review.dueAfter)
+        assertEquals(expected.due, cards.byId(reviewCard.id)?.due)
+        assertEquals(2, cards.newCount())
+
+        decks.selectDeck(2, selectedAt = 3)
+        engine.startSession()
+        val secondQuestion = await { it.phase == Phase.QUESTION }
+        assertEquals(otherCardId, secondQuestion.cardId)
+        engine.reveal(secondQuestion.presentationId)
+        await { it.phase == Phase.ANSWER }
+        engine.grade(secondQuestion.presentationId, Rating.GOOD)
+        await { it.phase == Phase.FINISHED && it.reviewed == 1 }
+        assertEquals(1, cards.introducedOn(review.studyDay))
+        decks.selectDeck(1, selectedAt = 4)
+        assertEquals(0, cards.introducedOn(review.studyDay))
     }
 
     @Test
@@ -303,5 +367,77 @@ class SessionEngineTest {
         assertEquals(3, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
         assertEquals(false, db.sessionDao().get()!!.active)
         assertEquals(false, engine.acceptsHardwareKeys())
+    }
+
+    @Test
+    fun persistedVolumeBindingsReplayRevealPauseAndGradeTheExpectedSide() = runBlocking {
+        val previous = settings.current()
+        val bindings = VolumeKeyBindings(
+            upPress = VolumeKeyAction.GOOD,
+            downPress = VolumeKeyAction.PAUSE,
+            upHold = VolumeKeyAction.REPLAY,
+            downHold = VolumeKeyAction.REVEAL
+        )
+        try {
+            settings.setSideButtonsEnabled(false)
+            VolumeKeyGesture.entries.forEach { gesture -> settings.setVolumeKeyAction(gesture, bindings[gesture]) }
+            assertEquals(bindings, SettingsRepository(context).current().volumeKeys)
+
+            engine.startSession()
+            val question = await { it.phase == Phase.QUESTION }
+            val initialPlayback = withTimeout(10_000) { playedOrders.receive() }
+            settings.setSideButtonsEnabled(true)
+            withTimeout(10_000) {
+                while (!engine.acceptsHardwareKeys()) delay(10)
+            }
+
+            engine.onHardwareKey(VolumeKeyGesture.UP_HOLD, question)
+            assertEquals(initialPlayback, withTimeout(10_000) { playedOrders.receive() })
+            assertEquals(question.presentationId, engine.state.value.presentationId)
+
+            engine.onHardwareKey(VolumeKeyGesture.DOWN_HOLD, question)
+            val answer = await { it.phase == Phase.ANSWER }
+            engine.onHardwareKey(VolumeKeyGesture.UP_PRESS, question)
+            engine.onHardwareKey(VolumeKeyGesture.DOWN_PRESS, answer)
+            await { it.phase == Phase.PAUSED }
+            assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
+
+            engine.resumeSession()
+            val resumedAnswer = await { it.phase == Phase.ANSWER }
+            engine.onHardwareKey(VolumeKeyGesture.UP_PRESS, resumedAnswer)
+            val next = await { it.phase == Phase.QUESTION && it.presentationId != answer.presentationId }
+            assertEquals(1, next.good)
+        } finally {
+            VolumeKeyGesture.entries.forEach { gesture ->
+                settings.setVolumeKeyAction(gesture, previous.volumeKeys[gesture])
+            }
+            settings.setSideButtonsEnabled(previous.sideButtonsEnabled)
+        }
+    }
+
+    @Test
+    fun playbackOrderComesFromTheCardsDeckAfterRestoringASession() = runBlocking {
+        val decks = db.importDao()
+        val order = PlaybackOrder.defaultFor("de").move(Side.ANSWER, 1, Side.QUESTION, 0)
+        decks.putDeck(DeckEntity(1L, "First deck", 3, null, 2L))
+        decks.putDeck(DeckEntity(2L, "Other deck", 0, null, 1L))
+        decks.setPlaybackOrder(1L, order.encode())
+
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        assertEquals(Side.QUESTION to order, withTimeout(10_000) { playedOrders.receive() })
+        engine.reveal(question.presentationId)
+        assertEquals(Side.ANSWER to order, withTimeout(10_000) { playedOrders.receive() })
+        engine.pause()
+        await { it.phase == Phase.PAUSED }
+
+        decks.selectDeck(2L, 3L)
+        engine.detachPlayer()
+        val restarted = SessionEngine(db, settings, audio, scope)
+        restarted.attachPlayer(FakePlayer())
+        restarted.startSession()
+        withTimeout(10_000) { restarted.state.first { it.phase == Phase.PAUSED } }
+        restarted.resumeSession()
+        assertEquals(Side.ANSWER to order, withTimeout(10_000) { playedOrders.receive() })
     }
 }

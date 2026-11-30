@@ -29,6 +29,9 @@ interface CardDao {
     @Query("SELECT * FROM cards WHERE $ACTIVE_DECK ORDER BY sortIndex, id")
     suspend fun allForActiveDeck(): List<CardEntity>
 
+    @Query("SELECT sourceLanguage FROM cards WHERE deckId = :deckId ORDER BY sortIndex, id LIMIT 1")
+    fun observeSourceLanguageForDeck(deckId: Long): Flow<String?>
+
     @Query("SELECT * FROM cards WHERE id = :id")
     suspend fun byId(id: Long): CardEntity?
 
@@ -78,10 +81,10 @@ interface CardDao {
             COUNT(CASE WHEN $AUDIO_READY AND fsrsState = 0 THEN 1 END)
                 AS preparedNew
         FROM cards
-        WHERE $ACTIVE_DECK
+        WHERE deckId = :deckId OR (:deckId IS NULL AND $ACTIVE_DECK)
         """
     )
-    fun observeStudyCounts(now: Long, day: String, signature: String?): Flow<StudyCounts>
+    fun observeStudyCounts(now: Long, day: String, signature: String?, deckId: Long? = null): Flow<StudyCounts>
 
     @Query("SELECT * FROM cards WHERE id = :id")
     fun observeById(id: Long): Flow<CardEntity?>
@@ -178,6 +181,9 @@ interface ImportDao {
     @Query("SELECT * FROM decks $DECK_ORDER LIMIT 1")
     suspend fun getActiveDeck(): DeckEntity?
 
+    @Query("SELECT * FROM decks WHERE id = :deckId")
+    suspend fun deckById(deckId: Long): DeckEntity?
+
     @Query("SELECT * FROM decks $DECK_ORDER")
     fun observeDecks(): Flow<List<DeckEntity>>
 
@@ -186,6 +192,15 @@ interface ImportDao {
             "(SELECT MAX(MAX(importedAt, selectedAt)) FROM decks) + 1) WHERE id = :deckId"
     )
     suspend fun selectDeck(deckId: Long, selectedAt: Long)
+
+    @Query("UPDATE decks SET dailyNewLimit = :dailyNewLimit, desiredRetentionPercent = :desiredRetentionPercent WHERE id = :deckId")
+    suspend fun setStudySettings(deckId: Long, dailyNewLimit: Int?, desiredRetentionPercent: Int)
+
+    @Query("UPDATE decks SET fsrsWeights = :fsrsWeights WHERE id = :deckId")
+    suspend fun setFsrsWeights(deckId: Long, fsrsWeights: String?)
+
+    @Query("UPDATE decks SET playbackOrder = :playbackOrder WHERE id = :deckId")
+    suspend fun setPlaybackOrder(deckId: Long, playbackOrder: String?)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putDeck(deck: DeckEntity)

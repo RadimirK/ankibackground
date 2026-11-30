@@ -286,8 +286,8 @@ class SessionService : MediaSessionService() {
             else -> "Anki Background"
         }
         val text = when (snapshot.phase) {
-            Phase.QUESTION -> "Question · volume ↑ reveals the answer"
-            Phase.ANSWER -> "Answer · volume ↑ = Good, volume ↓ = Again"
+            Phase.QUESTION -> "Question"
+            Phase.ANSWER -> "Answer"
             Phase.PAUSED -> snapshot.message ?: "Tap Resume to replay this side"
             Phase.FINISHED -> snapshot.message ?: "Reviewed ${snapshot.reviewed} cards"
             else -> "Preparing session…"

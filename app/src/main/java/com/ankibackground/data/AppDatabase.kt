@@ -15,6 +15,18 @@ internal val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
+internal val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE decks ADD COLUMN dailyNewLimit INTEGER")
+        db.execSQL(
+            "ALTER TABLE decks ADD COLUMN desiredRetentionPercent INTEGER NOT NULL " +
+                "DEFAULT $DEFAULT_DESIRED_RETENTION_PERCENT"
+        )
+        db.execSQL("ALTER TABLE decks ADD COLUMN fsrsWeights TEXT")
+        db.execSQL("ALTER TABLE decks ADD COLUMN playbackOrder TEXT")
+    }
+}
+
 @Database(
     entities = [
         CardEntity::class,
@@ -23,7 +35,7 @@ internal val MIGRATION_1_2 = object : Migration(1, 2) {
         SessionStateEntity::class,
         ImportStateEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -42,7 +54,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "anki_background.db"
-                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
             }
     }
 }

@@ -8,14 +8,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
 import com.ankibackground.App
+import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.audio.TtsState
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ImportStateEntity
+import com.ankibackground.data.MAX_DAILY_NEW_LIMIT
 import com.ankibackground.data.SessionStateEntity
 import com.ankibackground.data.StudyCounts
+import com.ankibackground.data.VolumeKeyAction
+import com.ankibackground.data.VolumeKeyGesture
 import com.ankibackground.session.SessionService
 import com.ankibackground.session.SessionSnapshot
+import com.ankibackground.srs.FsrsScheduler
+import com.ankibackground.srs.FsrsWeights
 import com.ankibackground.srs.QueuePolicy
 import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
@@ -76,16 +82,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val signatureFlow = combine(graph.tts.state, graph.settings.settings) { tts, settings ->
         graph.tts.studyAudioSignature(tts, settings)
     }.distinctUntilChanged()
-    private val countsFlow = combine(nowFlow, signatureFlow) { now, signature ->
-        now to signature
-    }.flatMapLatest { (now, signature) ->
-        graph.cardDao().observeStudyCounts(now, StudyDay.key(now), signature).map { it to signature }
+    private val countsFlow = combine(nowFlow, signatureFlow, graph.importDao().observeDeck()) { now, signature, deck ->
+        Triple(now, signature, deck)
+    }.flatMapLatest { (now, signature, deck) ->
+        graph.cardDao().observeStudyCounts(now, StudyDay.key(now), signature, deck?.id)
+            .map { Triple(deck, it, signature) }
     }
     private val baseFlow = combine(
-        graph.importDao().observeDeck(),
         countsFlow,
         graph.settings.settings
-    ) { deck, (counts, signature), settings -> LibraryBase(deck, counts, signature, settings) }
+    ) { (deck, counts, signature), settings -> LibraryBase(deck, counts, signature, settings) }
     private val extraFlow = combine(
         graph.sessionDao().observe(),
         graph.importDao().observe(),
@@ -94,7 +100,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) { session, importState, importing, tts -> LibraryExtra(session, importState, importing, tts) }
 
     val library: StateFlow<LibraryUi> = combine(baseFlow, extraFlow) { base, extra ->
-        val allowedNew = QueuePolicy.remainingNew(base.settings.dailyNewLimit, base.counts.introducedToday)
+        val dailyNewLimit = base.deck?.dailyNewLimit ?: base.settings.dailyNewLimit
+        val allowedNew = QueuePolicy.remainingNew(dailyNewLimit, base.counts.introducedToday)
         val signature = graph.tts.studyAudioSignature(extra.tts, base.settings)
         val currentAudioCounts = base.counts.takeIf { signature == base.audioSignature }
         val prepared = currentAudioCounts?.prepared ?: 0
@@ -182,12 +189,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         SessionService.send(context, SessionService.ACTION_DISMISS)
     }
 
-    fun setDailyNewLimit(value: Int) = viewModelScope.launch {
-        graph.settings.setDailyNewLimit(value)
+    fun setStudySettings(deckId: Long, dailyNewLimit: Int?, desiredRetentionPercent: Int) = viewModelScope.launch {
+        graph.importDao().setStudySettings(
+            deckId = deckId,
+            dailyNewLimit = dailyNewLimit?.coerceIn(0, MAX_DAILY_NEW_LIMIT),
+            desiredRetentionPercent = desiredRetentionPercent.coerceIn(
+                FsrsScheduler.MIN_DESIRED_RETENTION_PERCENT, FsrsScheduler.MAX_DESIRED_RETENTION_PERCENT
+            )
+        )
+    }
+
+    fun setFsrsWeights(deckId: Long, weights: String?) = viewModelScope.launch {
+        val validated = if (weights == null) null else {
+            val parsed = FsrsWeights.parse(weights).getOrNull() ?: return@launch
+            parsed.joinToString(", ")
+        }
+        graph.importDao().setFsrsWeights(deckId, validated)
     }
 
     fun setPlayExamples(value: Boolean) = viewModelScope.launch {
         graph.settings.setPlayExamples(value)
+    }
+
+    internal fun observeDeckSourceLanguage(deckId: Long) =
+        graph.cardDao().observeSourceLanguageForDeck(deckId).distinctUntilChanged()
+
+    internal fun setPlaybackOrder(deckId: Long, order: PlaybackOrder?) = viewModelScope.launch {
+        if (importProgress.value.running) return@launch
+        graph.db.withTransaction {
+            if (graph.sessionDao().get()?.active != true) {
+                graph.importDao().setPlaybackOrder(deckId, order?.encode())
+            }
+        }
     }
 
     fun setTtsVoice(value: String) = viewModelScope.launch {
@@ -201,6 +234,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSideButtonsEnabled(value: Boolean) = viewModelScope.launch {
         graph.settings.setSideButtonsEnabled(value)
+    }
+
+    fun setVolumeKeyAction(gesture: VolumeKeyGesture, action: VolumeKeyAction) = viewModelScope.launch {
+        graph.settings.setVolumeKeyAction(gesture, action)
     }
 
     fun setVolumePercent(value: Int) = viewModelScope.launch {

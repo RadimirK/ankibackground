@@ -1,6 +1,8 @@
 package com.ankibackground.session
 
 import com.ankibackground.audio.AudioAssetStore
+import com.ankibackground.audio.AudioPart
+import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.audio.TtsManager
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
@@ -104,6 +106,55 @@ class StoredSessionAudioTest {
             listOf(synthesized),
             audio.filesForSide(japanese.copy(explanationAudioPath = null), Side.ANSWER, true)
         )
+    }
+
+    @Test
+    fun customOrderMovesAllAudioPartsAndKeepsDefinitionsTogether() {
+        val word = media("word.wav")
+        val example = media("sentence.wav")
+        val firstAnswer = media("first.wav")
+        val secondAnswer = media("second.wav")
+        val withAudio = card.copy(
+            wordTtsPath = store.relative(word),
+            exampleTtsPath = store.relative(example),
+            answerAudioPathsJson = JsonCodec.encodeList(listOf(store.relative(firstAnswer), store.relative(secondAnswer)))
+        )
+        val order = PlaybackOrder(
+            question = listOf(AudioPart.EXAMPLE),
+            answer = listOf(AudioPart.DEFINITIONS, AudioPart.WORD)
+        )
+
+        assertEquals(listOf(example), audio.filesForSide(withAudio, Side.QUESTION, false, order))
+        assertEquals(listOf(firstAnswer, secondAnswer, word), audio.filesForSide(withAudio, Side.ANSWER, false, order))
+
+        val definitionsFirst = order.move(Side.ANSWER, 0, Side.QUESTION, 0)
+        assertEquals(
+            listOf(firstAnswer, secondAnswer, example),
+            audio.filesForSide(withAudio, Side.QUESTION, false, definitionsFirst)
+        )
+        assertEquals(listOf(word), audio.filesForSide(withAudio, Side.ANSWER, false, definitionsFirst))
+    }
+
+    @Test
+    fun sentenceOnlyKaishiCardUsesTheSentenceInPlaceOfAMissingQuestionWord() {
+        val sentence = media("japanese-sentence.mp3")
+        val explanation = media("explanation.mp3")
+        val sentenceOnly = card.copy(
+            sourceLanguage = "ja",
+            exampleAudioPath = store.relative(sentence),
+            explanationAudioPath = store.relative(explanation)
+        )
+        val sentenceOnAnswer = PlaybackOrder.defaultFor("de")
+
+        assertEquals(listOf(sentence), audio.filesForSide(sentenceOnly, Side.QUESTION, false, sentenceOnAnswer))
+        assertEquals(listOf(explanation), audio.filesForSide(sentenceOnly, Side.ANSWER, false, sentenceOnAnswer))
+
+        val reverseOrder = PlaybackOrder(
+            question = listOf(AudioPart.DEFINITIONS),
+            answer = listOf(AudioPart.EXAMPLE, AudioPart.WORD)
+        )
+        assertEquals(listOf(explanation), audio.filesForSide(sentenceOnly, Side.QUESTION, false, reverseOrder))
+        assertEquals(listOf(sentence), audio.filesForSide(sentenceOnly, Side.ANSWER, false, reverseOrder))
     }
 
     @Test

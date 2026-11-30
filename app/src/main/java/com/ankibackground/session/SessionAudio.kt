@@ -1,7 +1,9 @@
 package com.ankibackground.session
 
 import com.ankibackground.audio.AudioAssetStore
+import com.ankibackground.audio.AudioPart
 import com.ankibackground.audio.AudioPreparer
+import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.audio.TtsManager
 import com.ankibackground.audio.TtsState
 import com.ankibackground.data.AppSettings
@@ -14,7 +16,12 @@ import java.util.Locale
 internal interface SessionAudio {
     fun currentSignature(settings: AppSettings): String?
 
-    fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean): List<File>
+    fun filesForSide(
+        card: CardEntity,
+        side: Side,
+        playExamples: Boolean,
+        order: PlaybackOrder? = null
+    ): List<File>
 
     fun finishFile(manual: Boolean, ttsRate: Float): File?
 }
@@ -26,35 +33,52 @@ internal class StoredSessionAudio(
     override fun currentSignature(settings: AppSettings): String? =
         tts.studyAudioSignature(tts.state.value, settings)
 
-    override fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean): List<File> =
-        when (side) {
-            Side.QUESTION -> {
-                val word = store.absolute(card.wordAudioPath)
-                if (card.sourceLanguage == "ja") {
-                    val sentence = store.absolute(card.exampleAudioPath)
-                    when {
-                        word == null -> listOfNotNull(sentence)
-                        playExamples && sentence != word -> listOfNotNull(word, sentence)
-                        else -> listOf(word)
-                    }
-                } else {
-                    listOfNotNull(word ?: store.absolute(card.wordTtsPath))
+    override fun filesForSide(
+        card: CardEntity,
+        side: Side,
+        playExamples: Boolean,
+        order: PlaybackOrder?
+    ): List<File> {
+        val playback = order ?: PlaybackOrder.defaultFor(card.sourceLanguage)
+        val includeExample = order != null || playExamples
+        val japanese = card.sourceLanguage == "ja"
+        val word = recording(card.wordAudioPath, card.wordTtsPath.takeUnless { japanese })
+        val example = recording(card.exampleAudioPath, card.exampleTtsPath.takeUnless { japanese })
+
+        // The sentence stands in for a missing Kaishi question word if it would otherwise be absent.
+        val sentenceAsQuestionWord = japanese && word == null && AudioPart.WORD in playback.question &&
+            (!includeExample || AudioPart.EXAMPLE !in playback.question)
+
+        return buildList {
+            var prompt: File? = null
+            fun addPrompt(file: File?) {
+                if (file != null && file != prompt) {
+                    add(file)
+                    prompt = file
                 }
             }
-            Side.ANSWER -> buildList {
-                val explanation = store.absolute(card.explanationAudioPath)
-                if (explanation != null) {
-                    add(explanation)
-                } else {
-                    JsonCodec.list(card.answerAudioPathsJson).mapNotNullTo(this, store::absolute)
-                }
-                if (playExamples && card.sourceLanguage != "ja") {
-                    val example = store.absolute(card.exampleAudioPath)
-                        ?: store.absolute(card.exampleTtsPath)
-                    if (example != null) add(example)
+
+            for (part in playback.parts(side)) {
+                when (part) {
+                    AudioPart.WORD -> addPrompt(
+                        word ?: example.takeIf { side == Side.QUESTION && sentenceAsQuestionWord }
+                    )
+                    AudioPart.EXAMPLE -> addPrompt(example.takeIf { includeExample && !sentenceAsQuestionWord })
+                    AudioPart.DEFINITIONS -> {
+                        val explanation = store.absolute(card.explanationAudioPath)
+                        if (explanation != null) {
+                            add(explanation)
+                        } else {
+                            JsonCodec.list(card.answerAudioPathsJson).mapNotNullTo(this, store::absolute)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun recording(importedPath: String?, fallbackPath: String?): File? =
+        store.absolute(importedPath) ?: store.absolute(fallbackPath)
 
     override fun finishFile(manual: Boolean, ttsRate: Float): File? {
         val ready = tts.state.value as? TtsState.Ready ?: return null
