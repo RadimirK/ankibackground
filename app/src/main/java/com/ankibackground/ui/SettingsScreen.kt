@@ -1,0 +1,356 @@
+package com.ankibackground.ui
+
+import android.content.Intent
+import android.media.AudioManager
+import android.provider.Settings
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Accessibility
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ankibackground.audio.TtsState
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val tts by viewModel.ttsState.collectAsStateWithLifecycle()
+    val prep by viewModel.prepProgress.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    var serviceEnabled by remember { mutableStateOf(isVolumeKeyServiceEnabled(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                serviceEnabled = isVolumeKeyServiceEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    var dailyLimit by remember { mutableFloatStateOf(settings.dailyNewLimit.toFloat()) }
+    LaunchedEffect(settings.dailyNewLimit) {
+        dailyLimit = settings.dailyNewLimit.toFloat()
+    }
+    var rate by remember { mutableFloatStateOf(settings.ttsRate) }
+    LaunchedEffect(settings.ttsRate) { rate = settings.ttsRate }
+    val audioManager = remember { context.getSystemService(AudioManager::class.java) }
+    val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
+    var volume by remember { mutableFloatStateOf(settings.volumePercent.toFloat()) }
+    LaunchedEffect(settings.volumePercent) { volume = settings.volumePercent.toFloat() }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                SettingsSection("Study") {
+                    Text("New cards per day: ${dailyLimit.roundToInt()}", fontWeight = FontWeight.Medium)
+                    Slider(
+                        value = dailyLimit,
+                        onValueChange = { dailyLimit = it },
+                        onValueChangeFinished = { viewModel.setDailyNewLimit(dailyLimit.roundToInt()) },
+                        valueRange = 0f..100f,
+                        steps = 19
+                    )
+                    Text(
+                        "The limit is shared across sessions and counted by local study date.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            item {
+                SettingsSection("Audio") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Play German example after definitions", fontWeight = FontWeight.Medium)
+                            Text(
+                                "The English translation stays visible on screen.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.playExamples,
+                            onCheckedChange = { viewModel.setPlayExamples(it) }
+                        )
+                    }
+
+                    Text("English TTS voice", fontWeight = FontWeight.Medium)
+                    when (val state = tts) {
+                        is TtsState.Ready -> {
+                            var expanded by remember { mutableStateOf(false) }
+                            ExposedDropdownMenuBox(
+                                expanded = expanded,
+                                onExpandedChange = { expanded = it }
+                            ) {
+                                OutlinedTextField(
+                                    value = state.englishVoice.label,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("Voice") },
+                                    trailingIcon = {
+                                        ExposedDropdownMenuDefaults.TrailingIcon(expanded)
+                                    },
+                                    modifier = Modifier
+                                        .menuAnchor()
+                                        .fillMaxWidth()
+                                )
+                                ExposedDropdownMenu(
+                                    expanded = expanded,
+                                    onDismissRequest = { expanded = false }
+                                ) {
+                                    state.englishVoices.forEach { voice ->
+                                        DropdownMenuItem(
+                                            text = { Text(voice.label) },
+                                            onClick = {
+                                                viewModel.setTtsVoice(voice.name)
+                                                expanded = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                "Changing the voice or speed requires preparing audio again.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is TtsState.MissingLanguage -> Text(
+                            state.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        is TtsState.Error -> Text(
+                            state.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        TtsState.Initializing -> Text(
+                            "Starting text-to-speech…",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    OutlinedButton(onClick = viewModel::refreshTts) { Text("Check voices") }
+
+                    Text("Speech rate: ${"%.2f".format(rate)}×", fontWeight = FontWeight.Medium)
+                    Slider(
+                        value = rate,
+                        onValueChange = { rate = it },
+                        onValueChangeFinished = { viewModel.setTtsRate(rate) },
+                        valueRange = 0.5f..2.0f,
+                        steps = 14
+                    )
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.VolumeUp, contentDescription = null)
+                        Spacer(Modifier.size(8.dp))
+                        Text("Media volume before session: ${volume.roundToInt()}%")
+                    }
+                    Slider(
+                        value = volume,
+                        onValueChange = {
+                            volume = it
+                            val index = (maxVolume * (it / 100f)).toInt().coerceIn(0, maxVolume)
+                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
+                        },
+                        onValueChangeFinished = {
+                            viewModel.setVolumePercent(volume.roundToInt())
+                        },
+                        valueRange = 0f..100f
+                    )
+                    if (prep.running) {
+                        LinearProgressIndicator(
+                            progress = {
+                                if (prep.total > 0) prep.done.toFloat() / prep.total else 0f
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Button(onClick = viewModel::prepareAudio, enabled = !prep.running) {
+                        Icon(Icons.Outlined.GraphicEq, contentDescription = null)
+                        Spacer(Modifier.size(8.dp))
+                        Text("Prepare offline audio")
+                    }
+                }
+            }
+            item {
+                SettingsSection("Hardware volume keys") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Use volume keys during sessions", fontWeight = FontWeight.Medium)
+                            Text(
+                                "Uses a key-filtering accessibility service. It never reads screen " +
+                                    "content and passes keys through outside a session.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.sideButtonsEnabled,
+                            onCheckedChange = { enabled ->
+                                viewModel.setSideButtonsEnabled(enabled)
+                                if (enabled) {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            }
+                        )
+                    }
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (serviceEnabled) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            }
+                        )
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Outlined.Accessibility, contentDescription = null)
+                            Spacer(Modifier.size(8.dp))
+                            Text(
+                                if (serviceEnabled) {
+                                    "Accessibility service is enabled."
+                                } else {
+                                    "Accessibility service is disabled. Enable “Anki Background volume keys”."
+                                },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            context.startActivity(
+                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Open accessibility settings")
+                    }
+                    Text(
+                        "Screen-off key delivery depends on the phone model. Verify it on the target " +
+                            "device with a locked screen.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            item {
+                SettingsSection("About") {
+                    Text("Scheduler: FSRS-6, desired retention 90%", fontWeight = FontWeight.Medium)
+                    Text(
+                        "Implementation: io.github.open-spaced-repetition:fsrs:1.0.0. " +
+                            "“Remembered” maps to Good, “forgot” maps to Again. Fuzzing is disabled " +
+                            "so scheduling is deterministic.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Anki Background 1.0.0 · single deck, offline-first",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            content()
+        }
+    }
+}

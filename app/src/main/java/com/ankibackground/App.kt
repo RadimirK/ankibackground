@@ -1,0 +1,41 @@
+package com.ankibackground
+
+import android.app.Application
+import android.content.Context
+import com.ankibackground.audio.AudioAssetStore
+import com.ankibackground.audio.AudioPreparer
+import com.ankibackground.audio.TtsManager
+import com.ankibackground.data.AppDatabase
+import com.ankibackground.data.SettingsRepository
+import com.ankibackground.importer.ApkgImporter
+import com.ankibackground.session.SessionEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+
+class App : Application() {
+    lateinit var graph: AppGraph
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        graph = AppGraph(this)
+    }
+}
+
+class AppGraph(context: Context) {
+    val appContext: Context = context.applicationContext
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val db = AppDatabase.get(appContext)
+    val settings = SettingsRepository(appContext)
+    val store = AudioAssetStore(appContext)
+    val tts = TtsManager(appContext) { settings.current() }
+    val preparer = AudioPreparer(db, store, tts, settings, scope)
+    val importer = ApkgImporter(appContext, db, store, scope)
+    val engine = SessionEngine(appContext, db, settings, store, tts, scope)
+
+    fun cardDao() = db.cardDao()
+    fun importDao() = db.importDao()
+    fun sessionDao() = db.sessionDao()
+    fun reviewDao() = db.reviewDao()
+}

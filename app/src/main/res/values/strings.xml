@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Anki Background</string>
+    <string name="accessibility_service_label">Anki Background volume keys</string>
+    <string name="accessibility_service_description">Uses the volume keys to reveal the answer and grade cards while a background study session is active. Key events are passed through to the system when no session is running. The service never reads screen content.</string>
+</resources>

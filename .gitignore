@@ -1,0 +1,9 @@
+/.git-local/
+/.gradle/
+/.kotlin/
+**/build/
+/local.properties
+/.idea/
+*.iml
+/dist/
+/DE1K v1.0.1.apkg
