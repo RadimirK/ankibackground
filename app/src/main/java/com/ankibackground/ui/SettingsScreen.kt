@@ -133,9 +133,9 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("Play German example after definitions", fontWeight = FontWeight.Medium)
+                            Text("Play example sentences", fontWeight = FontWeight.Medium)
                             Text(
-                                "The English translation stays visible on screen.",
+                                "After the word in MvJ Kaishi and after the definitions in DE1K.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -183,7 +183,7 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                                 }
                             }
                             Text(
-                                "Changing the voice or speed requires preparing audio again.",
+                                "After changing the voice or speed, prepare synthesized audio again.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

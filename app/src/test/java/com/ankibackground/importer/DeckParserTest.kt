@@ -87,4 +87,46 @@ class DeckParserTest {
         assertEquals("", fields.word)
         assertEquals(emptyList<String>(), fields.definitions)
     }
+
+    @Test
+    fun parsesReorderedKaishiFieldsByOrdinal() {
+        val layout = checkNotNull(DeckParser.layout(mapOf(
+            "Word" to 3,
+            "Word Audio" to 1,
+            "Sentence" to 5,
+            "Sentence Audio" to 0,
+            "Explanation" to 2,
+            "Explanation Audio" to 6,
+            "Image" to 4
+        )))
+        val raw = listOf(
+            "[sound:sentence.mp3]",
+            "[sound:私.mp3]",
+            "Note: a speaker refers to themselves.",
+            "私",
+            "<img src=\"image.webp\">",
+            "<b>私</b>はアンです。<br>どうぞよろしく。",
+            "[sound:explanation.mp3]"
+        ).joinToString(DeckParser.FIELD_SEPARATOR.toString())
+
+        val fields = layout.parse(raw, fallbackSortIndex = 42)
+
+        assertEquals(42, fields.sortIndex)
+        assertEquals("ja", fields.sourceLanguage)
+        assertEquals("私", fields.word)
+        assertEquals("私", fields.front)
+        assertEquals("私はアンです。 どうぞよろしく。", fields.example)
+        assertEquals(listOf("Note: a speaker refers to themselves."), fields.definitions)
+        assertEquals(emptyList<String>(), fields.forms)
+        assertEquals("", fields.translation)
+        assertEquals("私.mp3", fields.wordAudio)
+        assertEquals("sentence.mp3", fields.exampleAudio)
+        assertEquals("explanation.mp3", fields.explanationAudio)
+    }
+
+    @Test
+    fun rejectsUnsupportedNoteLayouts() {
+        assertNull(DeckParser.layout(mapOf("Front" to 0, "Back" to 1)))
+        assertNull(DeckParser.legacyLayout("Basic front\u001fBasic back"))
+    }
 }

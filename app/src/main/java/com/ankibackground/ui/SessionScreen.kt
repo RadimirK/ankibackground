@@ -192,19 +192,21 @@ private fun ActiveContent(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                snapshot.word,
-                fontSize = 42.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
-            )
-            if (snapshot.forms.isNotEmpty()) {
+            if (snapshot.showsWord) {
                 Text(
-                    snapshot.forms.joinToString(" · "),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    snapshot.word,
+                    fontSize = 42.sp,
+                    fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
                 )
+                if (snapshot.forms.isNotEmpty()) {
+                    Text(
+                        snapshot.forms.joinToString(" · "),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
             if (snapshot.side == Side.ANSWER) {
                 Spacer(Modifier.height(4.dp))

@@ -6,4 +6,4 @@
 /.idea/
 *.iml
 /dist/
-/DE1K v1.0.1.apkg
+/*.apkg

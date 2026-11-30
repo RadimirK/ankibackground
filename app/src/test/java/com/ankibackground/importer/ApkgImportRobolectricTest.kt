@@ -6,6 +6,11 @@ import android.net.Uri
 import androidx.room.Room
 import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.data.AppDatabase
+import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
+import com.ankibackground.data.AppSettings
+import com.ankibackground.data.Side
+import com.ankibackground.audio.TtsManager
+import com.ankibackground.session.StoredSessionAudio
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -26,6 +31,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
@@ -196,6 +202,59 @@ class ApkgImportRobolectricTest {
             assertEquals(4, after.reps)
             assertEquals(1_800_000_000_000L, after.due)
             assertEquals("2026-01-01", after.introducedOn)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun realKaishiPlaysItsRecordingsAndRepairsPreviouslyImportedCards() = runBlocking {
+        assumeTrue(System.getProperty("apkgTest") == "true")
+        val archive = File(System.getProperty("kaishiPath"))
+        assumeTrue("Kaishi archive missing", archive.isFile)
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val store = AudioAssetStore(context)
+            val audio = StoredSessionAudio(store, TtsManager(context) { AppSettings() })
+            val importer = ApkgImporter(context, db, store, this)
+            val imported = importer.import(Uri.fromFile(archive), archive.name)
+            assertEquals("MvJ Kaishi", imported.deckName)
+            assertEquals(1500, imported.inserted)
+            val cards = db.cardDao().allForActiveDeck()
+            assertEquals((1..1500).toList(), cards.map { it.sortIndex })
+            assertTrue(cards.all { it.sourceLanguage == "ja" && it.audioSignature == RECORDED_AUDIO_SIGNATURE })
+            val first = cards.first()
+            assertEquals("私", first.word)
+            assertEquals("私はアンです。", first.example)
+            assertTrue(first.definitionsJson.contains("A pronoun"))
+            val playlist = audio.filesForSide(first, Side.QUESTION, true) +
+                audio.filesForSide(first, Side.ANSWER, true)
+            val names = listOf("私_ワタシ━_0_NHK-2016.mp3", "JLPT_Tango_N5_0001.mp3", "openai_tts_shimmer_1746363497.mp3")
+            assertEquals(names.size, playlist.size)
+            ZipFile(archive).use { zip ->
+                val media = JSONObject(zip.getInputStream(zip.getEntry("media")).bufferedReader().use { it.readText() })
+                val entries = media.keys().asSequence().associateBy { media.getString(it) }
+                for ((name, file) in names.zip(playlist)) {
+                    val expected = zip.getInputStream(zip.getEntry(entries.getValue(name))).use { it.readBytes() }
+                    org.junit.Assert.assertArrayEquals(name, expected, file.readBytes())
+                }
+            }
+            val sentenceOnly = cards.single { it.word == "失礼します" }
+            assertEquals(
+                listOf(store.absolute(sentenceOnly.exampleAudioPath)),
+                audio.filesForSide(sentenceOnly, Side.QUESTION, false)
+            )
+            db.cardDao().update(first.copy(word = "", sourceLanguage = "de", explanationAudioPath = null,
+                reps = 4, audioSignature = "obsolete"))
+            val repeated = importer.import(Uri.fromFile(archive), archive.name)
+            assertEquals(0, repeated.inserted)
+            val repaired = checkNotNull(db.cardDao().byId(first.id))
+            assertEquals(4, repaired.reps)
+            assertEquals("私", repaired.word)
+            assertEquals("ja", repaired.sourceLanguage)
+            assertEquals(RECORDED_AUDIO_SIGNATURE, repaired.audioSignature)
+            assertEquals(first.explanationAudioPath, repaired.explanationAudioPath)
         } finally {
             db.close()
         }

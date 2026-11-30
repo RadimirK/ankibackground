@@ -28,12 +28,27 @@ internal class StoredSessionAudio(
 
     override fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean): List<File> =
         when (side) {
-            Side.QUESTION -> listOfNotNull(
-                store.absolute(card.wordAudioPath) ?: store.absolute(card.wordTtsPath)
-            )
+            Side.QUESTION -> {
+                val word = store.absolute(card.wordAudioPath)
+                if (card.sourceLanguage == "ja") {
+                    val sentence = store.absolute(card.exampleAudioPath)
+                    when {
+                        word == null -> listOfNotNull(sentence)
+                        playExamples && sentence != word -> listOfNotNull(word, sentence)
+                        else -> listOf(word)
+                    }
+                } else {
+                    listOfNotNull(word ?: store.absolute(card.wordTtsPath))
+                }
+            }
             Side.ANSWER -> buildList {
-                JsonCodec.list(card.answerAudioPathsJson).mapNotNullTo(this, store::absolute)
-                if (playExamples) {
+                val explanation = store.absolute(card.explanationAudioPath)
+                if (explanation != null) {
+                    add(explanation)
+                } else {
+                    JsonCodec.list(card.answerAudioPathsJson).mapNotNullTo(this, store::absolute)
+                }
+                if (playExamples && card.sourceLanguage != "ja") {
                     val example = store.absolute(card.exampleAudioPath)
                         ?: store.absolute(card.exampleTtsPath)
                     if (example != null) add(example)

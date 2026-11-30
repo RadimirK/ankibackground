@@ -6,6 +6,7 @@ import com.ankibackground.audio.AudioPlayer
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.SettingsRepository
 import com.ankibackground.data.Side
 import io.github.openspacedrepetition.Rating
@@ -221,6 +222,29 @@ class SessionEngineTest {
         assertEquals(3, db.cardDao().newCount())
         assertEquals(0, db.reviewDao().countBetween(0L, Long.MAX_VALUE))
         assertEquals(null, db.sessionDao().get()?.cardId)
+    }
+
+    @Test
+    fun recordedCardsStartAndAdvanceWithoutATtsSignature() = runBlocking {
+        val cards = db.cardDao()
+        val second = requireNotNull(cards.bySourceKey("guid-2:0"))
+        val third = requireNotNull(cards.bySourceKey("guid-3:0"))
+        cards.update(second.copy(sourceLanguage = "ja", audioSignature = RECORDED_AUDIO_SIGNATURE))
+        cards.update(third.copy(sourceLanguage = "ja", audioSignature = RECORDED_AUDIO_SIGNATURE))
+        audioSignature = null
+
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        assertEquals(second.id, question.cardId)
+        assertEquals(false, question.showsWord)
+
+        engine.reveal(question.presentationId)
+        val answer = await { it.phase == Phase.ANSWER }
+        assertTrue(answer.showsWord)
+        engine.grade(answer.presentationId, Rating.GOOD)
+        val next = await { it.phase == Phase.QUESTION }
+        assertEquals(third.id, next.cardId)
+        assertEquals(false, next.showsWord)
     }
 
     @Test

@@ -7,7 +7,9 @@ import android.speech.tts.Voice
 import androidx.room.Room
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
+import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.JsonCodec
+import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -41,6 +43,54 @@ import java.util.Locale
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class, shadows = [ControlledTtsShadow::class])
 class AudioPreparerTest {
+    @Test
+    fun recordedReadinessAndMissingQuestionsDoNotRequireTts() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val settings = SettingsRepository(context)
+            val store = AudioAssetStore(context)
+            val tts = TtsManager(context) { settings.current() }
+            val sentence = File(store.mediaDir, "japanese-sentence.mp3").apply { writeText("sentence") }
+            val explanation = File(store.mediaDir, "english-explanation.mp3").apply { writeText("explanation") }
+            val recorded = card(1, "", "explanation").copy(
+                deckId = 1,
+                sourceLanguage = "ja",
+                word = "失礼します",
+                wordAudioPath = null,
+                exampleAudioPath = store.relative(sentence),
+                explanationAudioPath = store.relative(explanation),
+                audioSignature = RECORDED_AUDIO_SIGNATURE
+            )
+            db.importDao().putDeck(DeckEntity(2, "DE1K", 1, null, importedAt = 1))
+            db.importDao().putDeck(DeckEntity(1, "MvJ Kaishi", 2, null, importedAt = 2))
+            db.cardDao().insert(card(3, "", "German deck definition").copy(deckId = 2))
+            db.cardDao().insert(recorded)
+            db.cardDao().insert(
+                card(2, "", "another explanation").copy(
+                    deckId = 1,
+                    sourceLanguage = "ja",
+                    word = "私",
+                    explanationAudioPath = store.relative(explanation)
+                )
+            )
+
+            val preparer = AudioPreparer(db, store, tts, settings, scope)
+            preparer.start()
+            val finished = withTimeout(10_000) { preparer.state.first { it.status == PrepStatus.FINISHED } }
+
+            assertEquals(2, finished.total)
+            assertEquals(1, finished.done)
+            assertEquals(1, finished.failed)
+            assertEquals(listOf("私: No Japanese question recording"), finished.errors)
+            assertEquals(TtsState.Initializing, tts.state.value)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
     @Test
     fun pauseFinishesTheCurrentClipAndContinueReusesCompletedAudio() = runBlocking {
         Dispatchers.setMain(Dispatchers.Unconfined)

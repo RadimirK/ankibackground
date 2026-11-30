@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.ankibackground.App
 import com.ankibackground.audio.TtsState
 import com.ankibackground.data.AppSettings
@@ -45,6 +46,7 @@ data class LibraryUi(
     val sessionActive: Boolean = false,
     val sessionPaused: Boolean = false,
     val importState: ImportStateEntity? = null,
+    val importing: Boolean = false,
     val tts: TtsState = TtsState.Initializing
 ) {
     val hasDeck: Boolean get() = deck != null && total > 0
@@ -62,6 +64,7 @@ private data class LibraryBase(
 private data class LibraryExtra(
     val session: SessionStateEntity?,
     val importState: ImportStateEntity?,
+    val importing: Boolean,
     val tts: TtsState
 )
 
@@ -86,13 +89,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val extraFlow = combine(
         graph.sessionDao().observe(),
         graph.importDao().observe(),
+        graph.importer.state.map { it.running }.distinctUntilChanged(),
         graph.tts.state
-    ) { session, importState, tts -> LibraryExtra(session, importState, tts) }
+    ) { session, importState, importing, tts -> LibraryExtra(session, importState, importing, tts) }
 
     val library: StateFlow<LibraryUi> = combine(baseFlow, extraFlow) { base, extra ->
         val allowedNew = QueuePolicy.remainingNew(base.settings.dailyNewLimit, base.counts.introducedToday)
         val signature = graph.tts.studyAudioSignature(extra.tts, base.settings)
-        val currentAudioCounts = base.counts.takeIf { signature != null && signature == base.audioSignature }
+        val currentAudioCounts = base.counts.takeIf { signature == base.audioSignature }
         val prepared = currentAudioCounts?.prepared ?: 0
         LibraryUi(
             deck = base.deck,
@@ -106,6 +110,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             sessionActive = extra.session?.active == true,
             sessionPaused = extra.session?.paused == true,
             importState = extra.importState,
+            importing = extra.importing,
             tts = extra.tts
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUi())
@@ -117,6 +122,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         AppSettings()
     )
     val importProgress = graph.importer.state
+    val decks = graph.importDao().observeDecks()
     val prepProgress = graph.preparer.state
     val ttsState: StateFlow<TtsState> = graph.tts.state
     private val _voiceCheckStatus = MutableStateFlow(VoiceCheckStatus.Idle)
@@ -135,11 +141,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importDeck(uri: Uri) {
+        if (library.value.sessionActive || prepProgress.value.status.working || importProgress.value.running) return
+        graph.preparer.resetProgress()
         graph.importer.start(uri)
     }
 
+    fun selectDeck(deckId: Long) = viewModelScope.launch {
+        if (library.value.sessionActive || importProgress.value.running || prepProgress.value.status.working) {
+            return@launch
+        }
+        graph.db.withTransaction {
+            if (graph.sessionDao().get()?.active != true) {
+                graph.importDao().selectDeck(deckId, System.currentTimeMillis())
+            }
+        }
+        graph.preparer.resetProgress()
+    }
+
     fun prepareAudio() {
-        graph.preparer.start()
+        if (!importProgress.value.running) graph.preparer.start()
     }
 
     fun pauseAudioPreparation() {
@@ -147,7 +167,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startSession() {
-        SessionService.start(context)
+        if (!importProgress.value.running) SessionService.start(context)
     }
 
     fun reveal() = graph.engine.reveal(session.value.presentationId)

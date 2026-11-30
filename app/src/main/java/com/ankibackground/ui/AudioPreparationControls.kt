@@ -66,7 +66,7 @@ internal fun AudioPreparationControls(
         }
         Button(
             onClick = if (prep.status.working) onPause else onPrepare,
-            enabled = if (prep.status.working) prep.status == PrepStatus.RUNNING else library.hasDeck,
+            enabled = if (prep.status.working) prep.status == PrepStatus.RUNNING else library.hasDeck && !library.importing,
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(buttonLabel)

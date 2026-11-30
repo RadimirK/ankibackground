@@ -78,6 +78,35 @@ class StoredSessionAudioTest {
     }
 
     @Test
+    fun japaneseQuestionPlaysWordThenOptionalSentenceAndAnswerUsesTheRecording() {
+        val word = media("japanese-word.mp3")
+        val sentence = media("japanese-sentence.mp3")
+        val explanation = media("explanation.mp3")
+        val synthesized = media("synthesized.wav")
+        val japanese = card.copy(
+            sourceLanguage = "ja",
+            wordAudioPath = store.relative(word),
+            exampleAudioPath = store.relative(sentence),
+            explanationAudioPath = store.relative(explanation),
+            answerAudioPathsJson = JsonCodec.encodeList(listOf(store.relative(synthesized)))
+        )
+
+        assertNull(audio.currentSignature(AppSettings()))
+        assertEquals(listOf(word, sentence), audio.filesForSide(japanese, Side.QUESTION, true))
+        assertEquals(listOf(word), audio.filesForSide(japanese, Side.QUESTION, false))
+        assertEquals(listOf(explanation), audio.filesForSide(japanese, Side.ANSWER, true))
+        assertEquals(listOf(explanation), audio.filesForSide(japanese, Side.ANSWER, false))
+
+        val withoutWord = japanese.copy(wordAudioPath = null)
+        assertEquals(listOf(sentence), audio.filesForSide(withoutWord, Side.QUESTION, true))
+        assertEquals(listOf(sentence), audio.filesForSide(withoutWord, Side.QUESTION, false))
+        assertEquals(
+            listOf(synthesized),
+            audio.filesForSide(japanese.copy(explanationAudioPath = null), Side.ANSWER, true)
+        )
+    }
+
+    @Test
     fun finishPhraseRequiresAReadyTtsEngine() {
         assertNull(audio.finishFile(manual = false, ttsRate = 1.0f))
         assertNull(audio.finishFile(manual = true, ttsRate = 1.0f))

@@ -14,8 +14,8 @@ android {
         applicationId = "com.ankibackground"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -55,6 +55,8 @@ android {
         }
     }
 
+    sourceSets.getByName("test").resources.srcDir("schemas")
+
     testOptions {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
@@ -66,6 +68,11 @@ android {
                 "apkgPath",
                 providers.gradleProperty("apkgPath")
                     .getOrElse(rootProject.file("DE1K v1.0.1.apkg").absolutePath)
+            )
+            it.systemProperty(
+                "kaishiPath",
+                providers.gradleProperty("kaishiPath")
+                    .getOrElse(rootProject.file("MvJ Kaishi 1.5.apkg").absolutePath)
             )
         }
     }

@@ -1,8 +1,11 @@
 package com.ankibackground.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+
+const val RECORDED_AUDIO_SIGNATURE = "recorded-v1"
 
 /**
  * A single imported card. Content fields are refreshed on re-import; all fsrs* fields and
@@ -49,7 +52,9 @@ data class CardEntity(
     val reps: Int = 0,
     val lapses: Int = 0,
     val introducedOn: String? = null,
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val explanationAudioPath: String? = null,
+    @ColumnInfo(defaultValue = "'de'") val sourceLanguage: String = "de"
 ) {
     val isNew: Boolean get() = fsrsState == 0
 }
@@ -60,7 +65,8 @@ data class DeckEntity(
     val name: String,
     val cardCount: Int,
     val archiveName: String?,
-    val importedAt: Long
+    val importedAt: Long,
+    @ColumnInfo(defaultValue = "0") val selectedAt: Long = 0L
 )
 
 /**

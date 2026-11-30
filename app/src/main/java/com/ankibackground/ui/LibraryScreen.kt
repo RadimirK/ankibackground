@@ -27,6 +27,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,6 +40,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -50,6 +55,7 @@ import com.ankibackground.audio.PrepStatus
 import com.ankibackground.audio.TtsState
 import com.ankibackground.importer.ImportProgress
 import com.ankibackground.data.ImportStateEntity
+import com.ankibackground.data.DeckEntity
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,6 +65,7 @@ fun LibraryScreen(
     onOpenSettings: () -> Unit
 ) {
     val library by viewModel.library.collectAsStateWithLifecycle()
+    val decks by viewModel.decks.collectAsStateWithLifecycle(initialValue = emptyList())
     val importProgress by viewModel.importProgress.collectAsStateWithLifecycle()
     val prepProgress by viewModel.prepProgress.collectAsStateWithLifecycle()
     val voiceCheckStatus by viewModel.voiceCheckStatus.collectAsStateWithLifecycle()
@@ -93,6 +100,15 @@ fun LibraryScreen(
                         onStartSession = onStartSession
                     )
                 }
+                if (decks.size > 1) {
+                    item {
+                        DeckSelector(
+                            decks, library.deck?.id,
+                            enabled = !library.sessionActive && !importProgress.running && !prepProgress.status.working,
+                            onSelect = { viewModel.selectDeck(it) }
+                        )
+                    }
+                }
                 item {
                     StatsRow(library)
                 }
@@ -114,10 +130,35 @@ fun LibraryScreen(
                 }
             }
             item(key = "deck-import") {
-                ImportCard(library, importProgress, onPick = { picker.launch(arrayOf("*/*")) })
+                ImportCard(library, importProgress, prepProgress.status.working, onPick = { picker.launch(arrayOf("*/*")) })
             }
             if (library.hasDeck) item { ControlsHintCard() }
             item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun DeckSelector(
+    decks: List<DeckEntity>,
+    activeDeckId: Long?,
+    enabled: Boolean,
+    onSelect: (Long) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }, enabled = enabled) { Text("Switch deck") }
+        DropdownMenu(expanded = enabled && expanded, onDismissRequest = { expanded = false }) {
+            decks.forEach { deck ->
+                DropdownMenuItem(
+                    text = { Text(deck.name) },
+                    enabled = deck.id != activeDeckId,
+                    onClick = {
+                        expanded = false
+                        onSelect(deck.id)
+                    }
+                )
+            }
         }
     }
 }
@@ -136,7 +177,7 @@ private fun DeckCard(library: LibraryUi, onStartSession: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            val startEnabled = library.sessionActive || library.readyToStudy > 0
+            val startEnabled = library.sessionActive || (!library.importing && library.readyToStudy > 0)
             Button(
                 onClick = onStartSession,
                 enabled = startEnabled,
@@ -157,7 +198,7 @@ private fun DeckCard(library: LibraryUi, onStartSession: () -> Unit) {
                     style = MaterialTheme.typography.titleMedium
                 )
             }
-            if (!startEnabled && library.remaining > 0) {
+            if (!startEnabled && !library.importing && library.remaining > 0) {
                 Text(
                     "A due or new card needs offline audio before you can start.",
                     style = MaterialTheme.typography.bodySmall,
@@ -237,8 +278,7 @@ private fun AudioPreparationCard(
                 Text("Offline audio", style = MaterialTheme.typography.titleMedium)
             }
             Text(
-                "English definitions are synthesized locally with Android TextToSpeech. " +
-                    "The deck's German recordings are used for questions and examples.",
+                "Study uses the deck's recordings. Android text-to-speech can prepare missing English answers.",
                 style = MaterialTheme.typography.bodyMedium
             )
             if (checkingVoices) {
@@ -302,6 +342,7 @@ private fun AudioReadyCard(library: LibraryUi) {
 private fun ImportCard(
     library: LibraryUi,
     progress: ImportProgress,
+    preparing: Boolean,
     onPick: () -> Unit
 ) {
     ElevatedCard(Modifier.fillMaxWidth()) {
@@ -312,7 +353,7 @@ private fun ImportCard(
             )
             Text(
                 if (library.hasDeck) "Re-import the deck to update its text and audio and keep your review history."
-                else "Choose your DE1K .apkg file to import cards and recordings for offline study.",
+                else "Choose a DE1K or MvJ Kaishi .apkg file to import cards and recordings.",
                 style = MaterialTheme.typography.bodyMedium
             )
             if (progress.running) {
@@ -338,7 +379,7 @@ private fun ImportCard(
             }
             OutlinedButton(
                 onClick = onPick,
-                enabled = !progress.running && !library.sessionActive,
+                enabled = !progress.running && !library.sessionActive && !preparing,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(Icons.Outlined.FileOpen, contentDescription = null)
@@ -351,6 +392,8 @@ private fun ImportCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            } else if (preparing) {
+                Text("Pause audio preparation to import another deck.", style = MaterialTheme.typography.bodySmall)
             }
         }
     }

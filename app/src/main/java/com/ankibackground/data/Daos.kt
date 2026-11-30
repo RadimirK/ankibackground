@@ -7,6 +7,10 @@ import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+private const val AUDIO_READY = "(audioSignature = '$RECORDED_AUDIO_SIGNATURE' OR audioSignature = :signature)"
+private const val DECK_ORDER = "ORDER BY MAX(importedAt, selectedAt) DESC, id"
+private const val ACTIVE_DECK = "deckId = COALESCE((SELECT id FROM decks $DECK_ORDER LIMIT 1), deckId)"
+
 data class StudyCounts(
     val total: Int,
     val due: Int,
@@ -22,6 +26,9 @@ interface CardDao {
     @Query("SELECT * FROM cards ORDER BY sortIndex, id")
     suspend fun all(): List<CardEntity>
 
+    @Query("SELECT * FROM cards WHERE $ACTIVE_DECK ORDER BY sortIndex, id")
+    suspend fun allForActiveDeck(): List<CardEntity>
+
     @Query("SELECT * FROM cards WHERE id = :id")
     suspend fun byId(id: Long): CardEntity?
 
@@ -29,31 +36,34 @@ interface CardDao {
     suspend fun bySourceKey(sourceKey: String): CardEntity?
 
     @Query(
-        "SELECT * FROM cards WHERE audioSignature = :signature AND fsrsState != 0 AND due <= :now " +
+        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND fsrsState != 0 AND due <= :now " +
             "AND (:excludeId IS NULL OR id != :excludeId) ORDER BY due, sortIndex, id LIMIT 1"
     )
-    suspend fun nextPreparedDue(now: Long, signature: String, excludeId: Long?): CardEntity?
+    suspend fun nextPreparedDue(now: Long, signature: String?, excludeId: Long?): CardEntity?
 
     @Query(
-        "SELECT * FROM cards WHERE audioSignature = :signature AND fsrsState = 0 " +
+        "SELECT * FROM cards WHERE $ACTIVE_DECK AND $AUDIO_READY AND fsrsState = 0 " +
             "AND (:excludeId IS NULL OR id != :excludeId) " +
             "ORDER BY sortIndex, id LIMIT 1"
     )
-    suspend fun nextPreparedNew(signature: String, excludeId: Long?): CardEntity?
+    suspend fun nextPreparedNew(signature: String?, excludeId: Long?): CardEntity?
 
     @Query(
-        "SELECT EXISTS(SELECT 1 FROM cards WHERE (:excludeId IS NULL OR id != :excludeId) " +
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE $ACTIVE_DECK AND (:excludeId IS NULL OR id != :excludeId) " +
             "AND ((fsrsState != 0 AND due <= :now) OR (:allowNew AND fsrsState = 0)))"
     )
     suspend fun hasEligibleCards(now: Long, allowNew: Boolean, excludeId: Long?): Boolean
 
-    @Query("SELECT COUNT(*) FROM cards WHERE introducedOn = :day")
+    @Query("SELECT COUNT(*) FROM cards WHERE $ACTIVE_DECK AND introducedOn = :day")
     suspend fun introducedOn(day: String): Int
 
     @Query("SELECT COUNT(*) FROM cards")
     suspend fun count(): Int
 
-    @Query("SELECT COUNT(*) FROM cards WHERE fsrsState = 0")
+    @Query("SELECT COUNT(*) FROM cards WHERE deckId = :deckId")
+    suspend fun countForDeck(deckId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM cards WHERE $ACTIVE_DECK AND fsrsState = 0")
     suspend fun newCount(): Int
 
     @Query(
@@ -62,12 +72,13 @@ interface CardDao {
             COUNT(CASE WHEN fsrsState != 0 AND due <= :now THEN 1 END) AS due,
             COUNT(CASE WHEN fsrsState = 0 THEN 1 END) AS newCards,
             COUNT(CASE WHEN introducedOn = :day THEN 1 END) AS introducedToday,
-            COUNT(CASE WHEN audioSignature = :signature THEN 1 END) AS prepared,
-            COUNT(CASE WHEN audioSignature = :signature AND fsrsState != 0 AND due <= :now THEN 1 END)
+            COUNT(CASE WHEN $AUDIO_READY THEN 1 END) AS prepared,
+            COUNT(CASE WHEN $AUDIO_READY AND fsrsState != 0 AND due <= :now THEN 1 END)
                 AS preparedDue,
-            COUNT(CASE WHEN audioSignature = :signature AND fsrsState = 0 THEN 1 END)
+            COUNT(CASE WHEN $AUDIO_READY AND fsrsState = 0 THEN 1 END)
                 AS preparedNew
         FROM cards
+        WHERE $ACTIVE_DECK
         """
     )
     fun observeStudyCounts(now: Long, day: String, signature: String?): Flow<StudyCounts>
@@ -116,7 +127,10 @@ interface CardDao {
         preparedAt: Long
     )
 
-    @Query("UPDATE cards SET answerAudioPathsJson = NULL, audioSignature = NULL, audioPreparedAt = NULL")
+    @Query(
+        "UPDATE cards SET answerAudioPathsJson = NULL, audioSignature = NULL, audioPreparedAt = NULL " +
+            "WHERE audioSignature IS NULL OR audioSignature != '$RECORDED_AUDIO_SIGNATURE'"
+    )
     suspend fun clearAllAudioPreparation()
 }
 
@@ -158,8 +172,20 @@ interface ImportDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(state: ImportStateEntity)
 
-    @Query("SELECT * FROM decks ORDER BY importedAt DESC LIMIT 1")
+    @Query("SELECT * FROM decks $DECK_ORDER LIMIT 1")
     fun observeDeck(): Flow<DeckEntity?>
+
+    @Query("SELECT * FROM decks $DECK_ORDER LIMIT 1")
+    suspend fun getActiveDeck(): DeckEntity?
+
+    @Query("SELECT * FROM decks $DECK_ORDER")
+    fun observeDecks(): Flow<List<DeckEntity>>
+
+    @Query(
+        "UPDATE decks SET selectedAt = MAX(:selectedAt, " +
+            "(SELECT MAX(MAX(importedAt, selectedAt)) FROM decks) + 1) WHERE id = :deckId"
+    )
+    suspend fun selectDeck(deckId: Long, selectedAt: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putDeck(deck: DeckEntity)

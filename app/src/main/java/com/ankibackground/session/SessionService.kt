@@ -279,8 +279,8 @@ class SessionService : MediaSessionService() {
 
     private fun buildNotification(snapshot: SessionSnapshot): Notification {
         val title = when (snapshot.phase) {
-            Phase.QUESTION -> snapshot.word.ifBlank { "Study session" }
-            Phase.ANSWER -> snapshot.word.ifBlank { "Study session" }
+            Phase.QUESTION, Phase.ANSWER ->
+                snapshot.word.takeIf { snapshot.showsWord && it.isNotBlank() } ?: "Study session"
             Phase.PAUSED -> "Session paused"
             Phase.FINISHED -> "Session complete"
             else -> "Anki Background"

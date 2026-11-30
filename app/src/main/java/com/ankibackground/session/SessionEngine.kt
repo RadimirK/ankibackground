@@ -43,8 +43,11 @@ data class SessionSnapshot(
     val again: Int = 0,
     val sessionStartedAt: Long = 0L,
     val message: String? = null,
-    val error: String? = null
-)
+    val error: String? = null,
+    val sourceLanguage: String = "de"
+) {
+    val showsWord: Boolean get() = side == Side.ANSWER || sourceLanguage != "ja"
+}
 
 /**
  * The single owner of study-session logic. Commands arrive from the UI, the foreground service
@@ -481,7 +484,7 @@ class SessionEngine internal constructor(
         if (files.isEmpty()) {
             _state.value = _state.value.copy(
                 message = if (side == Side.QUESTION) {
-                    "No German question audio is available for this card."
+                    "No question audio is available for this card."
                 } else {
                     "No answer audio is available for this card. Prepare audio in the library."
                 }
@@ -531,6 +534,7 @@ class SessionEngine internal constructor(
         good = row?.goodCount ?: 0,
         again = row?.againCount ?: 0,
         sessionStartedAt = row?.sessionStartedAt ?: 0L,
-        message = message
+        message = message,
+        sourceLanguage = card?.sourceLanguage ?: "de"
     )
 }

@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.JsonCodec
+import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.SettingsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -63,7 +64,7 @@ class AudioPreparer(
                 throw error
             } catch (error: Exception) {
                 val message = error.message ?: "Offline audio preparation failed."
-                _state.update { it.copy(status = PrepStatus.FINISHED, errors = listOf(message)) }
+                _state.update { it.copy(status = PrepStatus.FINISHED, errors = it.errors + message) }
             }
         }
     }
@@ -76,16 +77,33 @@ class AudioPreparer(
         }
     }
 
+    fun resetProgress() {
+        _state.update { if (it.status.working) it else PrepProgress() }
+    }
+
     private suspend fun prepareInternal(): PrepProgress {
         checkForPause()
+        val cards = db.cardDao().allForActiveDeck()
+        val unprepared = cards.filterNot { isPrepared(it, signature = null) }
+        val (missingQuestion, candidates) = unprepared.partition {
+            it.sourceLanguage == "ja" && !hasRecordedQuestion(it)
+        }
+        val errors = missingQuestion.map { "${it.word}: No Japanese question recording" }.toMutableList()
+        _state.update {
+            it.copy(
+                total = cards.size,
+                done = cards.size - unprepared.size,
+                failed = missingQuestion.size,
+                errors = errors.takeLast(5)
+            )
+        }
+        if (candidates.isEmpty()) return finishPreparation(signature = null, errors = errors)
+
         val rate = settings.current().ttsRate
         val ready = tts.ensureReady().getOrThrow()
         val signature = tts.audioSignature(ready, rate)
-        val cards = db.cardDao().all()
-        val remaining = cards.filterNot { isPrepared(it, signature) }
-        _state.update { it.copy(total = cards.size, done = cards.size - remaining.size) }
-
-        val errors = mutableListOf<String>()
+        val remaining = candidates.filterNot { isPrepared(it, signature) }
+        _state.update { it.copy(done = cards.size - missingQuestion.size - remaining.size) }
 
         // Pre-generate both end-of-session phrases so they work offline at the end of a session.
         for (phrase in listOf(FINISH_PHRASE, ENDED_PHRASE)) {
@@ -94,11 +112,12 @@ class AudioPreparer(
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 errors += "End-of-session phrase: ${error.message}"
-                _state.update { it.copy(errors = errors.toList()) }
+                _state.update { it.copy(errors = errors.takeLast(5)) }
             }
         }
 
         for (card in remaining.inPreparationOrder(System.currentTimeMillis())) {
+            checkForPause()
             try {
                 prepareCard(card, ready, rate, signature)
                 _state.update { it.copy(done = it.done + 1) }
@@ -109,7 +128,11 @@ class AudioPreparer(
             }
         }
 
-        val currentCards = db.cardDao().all()
+        return finishPreparation(signature, errors)
+    }
+
+    private suspend fun finishPreparation(signature: String?, errors: List<String>): PrepProgress {
+        val currentCards = db.cardDao().allForActiveDeck()
         val preparedNow = currentCards.count { isPrepared(it, signature) }
         val failed = _state.value.failed
         return PrepProgress(
@@ -132,14 +155,23 @@ class AudioPreparer(
         rate: Float,
         signature: String
     ) {
-        val definitions = JsonCodec.list(card.definitionsJson)
-            .ifEmpty { listOf(card.translation.ifBlank { card.word }) }
-        val answerPaths = definitions.map { definition ->
-            synthesize(definition, Locale.US, ready.englishVoice.name, rate)
+        val answerPaths = if (store.exists(card.explanationAudioPath)) {
+            emptyList()
+        } else {
+            val definitions = JsonCodec.list(card.definitionsJson).ifEmpty {
+                val fallback = card.translation.ifBlank {
+                    if (card.sourceLanguage == "ja") error("No English explanation text or recording")
+                    card.word
+                }
+                listOf(fallback)
+            }
+            definitions.map { definition ->
+                synthesize(definition, Locale.US, ready.englishVoice.name, rate)
+            }
         }
 
         var wordTtsPath: String? = null
-        if (!store.exists(card.wordAudioPath)) {
+        if (card.sourceLanguage != "ja" && !store.exists(card.wordAudioPath)) {
             if (card.word.isBlank()) error("Word is empty and no German word recording exists")
             val german = ready.germanVoice
                 ?: error("No offline German voice for fallback word audio")
@@ -147,7 +179,7 @@ class AudioPreparer(
         }
 
         var exampleTtsPath: String? = null
-        if (!store.exists(card.exampleAudioPath) && card.example.isNotBlank()) {
+        if (card.sourceLanguage != "ja" && !store.exists(card.exampleAudioPath) && card.example.isNotBlank()) {
             val german = ready.germanVoice
                 ?: error("No offline German voice for fallback example audio")
             exampleTtsPath = synthesize(card.example, Locale.GERMAN, german.name, rate)
@@ -185,15 +217,26 @@ class AudioPreparer(
 
     private class PauseRequested : CancellationException()
 
-    fun isPrepared(card: CardEntity, signature: String): Boolean {
+    fun isPrepared(card: CardEntity, signature: String?): Boolean {
+        val hasRecordedAnswer = store.exists(card.explanationAudioPath)
+        if (card.audioSignature == RECORDED_AUDIO_SIGNATURE) {
+            return hasRecordedAnswer && hasRecordedQuestion(card)
+        }
+        if (signature == null) return false
         if (card.audioSignature != signature) return false
-        val answers = JsonCodec.list(card.answerAudioPathsJson)
-        if (answers.isEmpty() || answers.any { !store.exists(it) }) return false
+        if (!hasRecordedAnswer) {
+            val answers = JsonCodec.list(card.answerAudioPathsJson)
+            if (answers.isEmpty() || answers.any { !store.exists(it) }) return false
+        }
+        if (card.sourceLanguage == "ja") return hasRecordedQuestion(card)
         val wordOk = store.exists(card.wordAudioPath) || store.exists(card.wordTtsPath)
         val exampleOk = card.example.isBlank() ||
             store.exists(card.exampleAudioPath) || store.exists(card.exampleTtsPath)
         return wordOk && exampleOk
     }
+
+    private fun hasRecordedQuestion(card: CardEntity): Boolean =
+        store.exists(card.wordAudioPath) || (card.sourceLanguage == "ja" && store.exists(card.exampleAudioPath))
 
     companion object {
         const val FINISH_PHRASE = "Session complete."
@@ -211,4 +254,5 @@ internal fun CardEntity.hasSameAudioInputs(other: CardEntity): Boolean =
     word == other.word && front == other.front && formsJson == other.formsJson &&
         definitionsJson == other.definitionsJson && example == other.example &&
         translation == other.translation && wordAudioPath == other.wordAudioPath &&
-        exampleAudioPath == other.exampleAudioPath
+        exampleAudioPath == other.exampleAudioPath && explanationAudioPath == other.explanationAudioPath &&
+        sourceLanguage == other.sourceLanguage

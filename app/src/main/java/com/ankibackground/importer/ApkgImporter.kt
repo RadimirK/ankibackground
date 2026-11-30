@@ -14,6 +14,7 @@ import com.ankibackground.data.CardEntity
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.ImportStateEntity
 import com.ankibackground.data.JsonCodec
+import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -105,11 +106,9 @@ class ApkgImporter(
                     FileOutputStream(tempDb).use { output -> input.copyTo(output) }
                 }
 
-                val mediaMap = readMediaMap(zip)
-                val rows = readRows(tempDb)
-                if (rows.isEmpty()) error("The archive contains no cards")
+                val (rows, deckInfo) = readCollection(tempDb)
                 val total = rows.size
-                val deckInfo = readDeckInfo(tempDb, rows.firstOrNull()?.deckId ?: 0L)
+                val mediaMap = readMediaMap(zip)
 
                 val prepared = mutableListOf<PreparedCard>()
                 val extractedMedia = mutableMapOf<String, String?>()
@@ -123,12 +122,11 @@ class ApkgImporter(
                 }
 
                 for ((index, row) in rows.withIndex()) {
-                    val fields = DeckParser.parse(row.flds, row.sortIndexFallback)
                     prepared += PreparedCard(
                         row = row,
-                        fields = fields,
-                        wordAudioPath = extractMedia(fields.wordAudio),
-                        exampleAudioPath = extractMedia(fields.exampleAudio)
+                        wordAudioPath = extractMedia(row.fields.wordAudio),
+                        exampleAudioPath = extractMedia(row.fields.exampleAudio),
+                        explanationAudioPath = extractMedia(row.fields.explanationAudio)
                     )
                     if (index % 25 == 0 || index == total - 1) {
                         reportCards("Extracting cards and audio", index + 1, total)
@@ -140,9 +138,13 @@ class ApkgImporter(
                 val now = System.currentTimeMillis()
                 reportCards("Saving cards", 0, total)
                 db.withTransaction {
+                    check(db.sessionDao().get()?.active != true) {
+                        "Finish the current session before importing a deck."
+                    }
                     for ((index, p) in prepared.withIndex()) {
-                        val definitionsJson = JsonCodec.encodeList(p.fields.definitions)
-                        val formsJson = JsonCodec.encodeList(p.fields.forms)
+                        val fields = p.row.fields
+                        val definitionsJson = JsonCodec.encodeList(fields.definitions)
+                        val formsJson = JsonCodec.encodeList(fields.forms)
                         val sourceKey = "${p.row.guid}:${p.row.ord}"
                         val existing = db.cardDao().bySourceKey(sourceKey)
 
@@ -151,40 +153,54 @@ class ApkgImporter(
                             noteId = p.row.noteId,
                             ankiCardId = p.row.cardId,
                             guid = p.row.guid,
-                            sortIndex = p.fields.sortIndex,
-                            word = p.fields.word,
-                            front = p.fields.front,
+                            sortIndex = fields.sortIndex,
+                            word = fields.word,
+                            front = fields.front,
                             formsJson = formsJson,
                             definitionsJson = definitionsJson,
-                            example = p.fields.example,
-                            translation = p.fields.translation
+                            example = fields.example,
+                            translation = fields.translation,
+                            sourceLanguage = fields.sourceLanguage
                         )
                         // Keep the existing recording when a declared asset is missing from the
                         // archive. Removing the sound tag explicitly clears the recording.
+                        val previousAudio = existing?.takeIf { it.sourceLanguage == fields.sourceLanguage }
                         val imported = base.copy(
                             deckId = deckInfo.id,
                             sourceKey = sourceKey,
                             noteId = p.row.noteId,
                             ankiCardId = p.row.cardId,
                             guid = p.row.guid,
-                            sortIndex = p.fields.sortIndex,
-                            word = p.fields.word,
-                            front = p.fields.front,
+                            sortIndex = fields.sortIndex,
+                            word = fields.word,
+                            front = fields.front,
                             formsJson = formsJson,
                             definitionsJson = definitionsJson,
-                            example = p.fields.example,
-                            translation = p.fields.translation,
-                            wordAudioPath = p.fields.wordAudio?.let { p.wordAudioPath ?: base.wordAudioPath },
-                            exampleAudioPath = p.fields.exampleAudio?.let { p.exampleAudioPath ?: base.exampleAudioPath },
+                            example = fields.example,
+                            translation = fields.translation,
+                            sourceLanguage = fields.sourceLanguage,
+                            wordAudioPath = recordingPath(
+                                fields.wordAudio, p.wordAudioPath, previousAudio?.wordAudioPath
+                            ),
+                            exampleAudioPath = recordingPath(
+                                fields.exampleAudio, p.exampleAudioPath, previousAudio?.exampleAudioPath
+                            ),
+                            explanationAudioPath = recordingPath(
+                                fields.explanationAudio, p.explanationAudioPath, previousAudio?.explanationAudioPath
+                            ),
                             updatedAt = now
                         )
-                        val entity = if (existing != null && !imported.hasSameAudioInputs(existing)) {
+                        val recordedReady = imported.explanationAudioPath != null &&
+                            (imported.wordAudioPath != null || imported.exampleAudioPath != null)
+                        val wasRecordedReady = base.audioSignature == RECORDED_AUDIO_SIGNATURE
+                        val audioInputsChanged = existing != null && !imported.hasSameAudioInputs(existing)
+                        val entity = if (recordedReady != wasRecordedReady || audioInputsChanged) {
                             imported.copy(
                                 wordTtsPath = null,
                                 exampleTtsPath = null,
                                 answerAudioPathsJson = null,
-                                audioSignature = null,
-                                audioPreparedAt = null
+                                audioSignature = RECORDED_AUDIO_SIGNATURE.takeIf { recordedReady },
+                                audioPreparedAt = now.takeIf { recordedReady }
                             )
                         } else imported
                         if (existing == null) {
@@ -197,7 +213,7 @@ class ApkgImporter(
                         if ((index + 1) % 25 == 0) reportCards("Saving cards", index + 1, total)
                     }
                     _state.value = ImportProgress(running = true, message = "Finishing import…")
-                    val count = db.cardDao().count()
+                    val count = db.cardDao().countForDeck(deckInfo.id)
                     db.importDao().putDeck(
                         DeckEntity(
                             id = deckInfo.id,
@@ -207,6 +223,7 @@ class ApkgImporter(
                             importedAt = now
                         )
                     )
+                    db.importDao().selectDeck(deckInfo.id, now)
                     db.importDao().put(
                         ImportStateEntity(
                             status = "DONE",
@@ -298,85 +315,103 @@ class ApkgImporter(
         return result
     }
 
+    private fun recordingPath(declaredName: String?, extracted: String?, previous: String?): String? =
+        declaredName?.let { extracted ?: previous?.takeIf(store::exists) }
+
     private data class Row(
         val noteId: Long,
         val guid: String,
-        val flds: String,
         val cardId: Long,
         val ord: Int,
         val deckId: Long,
-        val sortIndexFallback: Int
+        val fields: DeckParser.Fields
     )
 
     private data class PreparedCard(
         val row: Row,
-        val fields: DeckParser.Fields,
         val wordAudioPath: String?,
-        val exampleAudioPath: String?
+        val exampleAudioPath: String?,
+        val explanationAudioPath: String?
     )
 
-    private fun readRows(dbFile: File): List<Row> {
-        val sqlite = SQLiteDatabase.openDatabase(
+    private data class DeckInfo(val id: Long, val name: String)
+
+    private fun readCollection(dbFile: File): Pair<List<Row>, DeckInfo> {
+        return SQLiteDatabase.openDatabase(
             dbFile.path,
             null,
             SQLiteDatabase.OPEN_READONLY
-        )
-        try {
+        ).use { sqlite ->
+            val (models, decks) = sqlite.rawQuery("SELECT * FROM col LIMIT 1", null).use { cursor ->
+                check(cursor.moveToFirst()) { "The archive is missing Anki collection metadata" }
+                val modelColumn = cursor.getColumnIndex("models")
+                val models = if (modelColumn >= 0) JSONObject(cursor.getString(modelColumn) ?: "{}") else null
+                models to JSONObject(cursor.string("decks"))
+            }
+            val layouts = mutableMapOf<Long, DeckParser.Layout>()
             val rows = mutableListOf<Row>()
             sqlite.rawQuery(
                 """
-                SELECT n.id AS noteId, n.guid AS guid, n.flds AS flds,
-                       c.id AS cardId, c.ord AS ord, c.did AS did, c.due AS due
+                SELECT n.*, c.id AS cardId, c.ord AS cardOrd, c.did AS deckId, c.due AS position
                 FROM notes n JOIN cards c ON c.nid = n.id
                 """.trimIndent(),
                 null
             ).use { cursor ->
+                val modelColumn = cursor.getColumnIndex("mid")
+                check((modelColumn >= 0) == (models != null)) { "The archive is missing Anki note-type metadata" }
                 while (cursor.moveToNext()) {
+                    val flds = cursor.string("flds")
+                    val layout = if (models == null) {
+                        DeckParser.legacyLayout(flds)
+                            ?: error("Unsupported note fields without Anki note-type metadata")
+                    } else {
+                        val modelId = cursor.getLong(modelColumn)
+                        layouts.getOrPut(modelId) { readNoteLayout(models, modelId) }
+                    }
                     rows += Row(
-                        noteId = cursor.long("noteId"),
+                        noteId = cursor.long("id"),
                         guid = cursor.string("guid"),
-                        flds = cursor.string("flds"),
                         cardId = cursor.long("cardId"),
-                        ord = cursor.int("ord"),
-                        deckId = cursor.long("did"),
-                        sortIndexFallback = cursor.int("due")
+                        ord = cursor.int("cardOrd"),
+                        deckId = cursor.long("deckId"),
+                        fields = layout.parse(flds, cursor.int("position"))
                     )
                 }
             }
-            return rows.sortedWith(
-                compareBy<Row> { DeckParser.parse(it.flds, it.sortIndexFallback).sortIndex }
+            check(rows.isNotEmpty()) { "The archive contains no cards" }
+            val ordered = rows.sortedWith(
+                compareBy<Row> { it.fields.sortIndex }
                     .thenBy { it.noteId }
                     .thenBy { it.ord }
             )
-        } finally {
-            sqlite.close()
+            ordered to readDeckInfo(decks, ordered.first().deckId)
         }
     }
 
-    private data class DeckInfo(val id: Long, val name: String)
-
-    private fun readDeckInfo(dbFile: File, fallbackId: Long): DeckInfo {
-        val sqlite = SQLiteDatabase.openDatabase(
-            dbFile.path,
-            null,
-            SQLiteDatabase.OPEN_READONLY
-        )
-        try {
-            sqlite.rawQuery("SELECT decks FROM col LIMIT 1", null).use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val obj = JSONObject(cursor.getString(0))
-                    val id = if (obj.has(fallbackId.toString())) fallbackId else {
-                        obj.keys().asSequence().firstOrNull()?.toLongOrNull() ?: fallbackId
-                    }
-                    val name = obj.optJSONObject(id.toString())?.optString("name")
-                        ?.takeIf { it.isNotBlank() } ?: "Imported deck"
-                    return DeckInfo(id, name)
-                }
+    private fun readNoteLayout(models: JSONObject, modelId: Long): DeckParser.Layout {
+        val model = models.optJSONObject(modelId.toString())
+            ?: error("The archive references an unknown Anki note type ($modelId)")
+        val name = model.optString("name", modelId.toString())
+        val fields = model.optJSONArray("flds")
+        val ordinals = mutableMapOf<String, Int>()
+        if (fields != null) {
+            for (index in 0 until fields.length()) {
+                val field = fields.optJSONObject(index) ?: continue
+                val ordinal = field.optInt("ord", -1)
+                ordinals[field.optString("name")] = if (ordinal in 0 until fields.length()) ordinal else -1
             }
-        } finally {
-            sqlite.close()
         }
-        return DeckInfo(fallbackId, "Imported deck")
+        return DeckParser.layout(ordinals)
+            ?: error("Unsupported Anki note type \"$name\". Supported note types are DE1K and MvJ Listening.")
+    }
+
+    private fun readDeckInfo(decks: JSONObject, fallbackId: Long): DeckInfo {
+        val id = if (decks.has(fallbackId.toString())) fallbackId else {
+            decks.keys().asSequence().firstOrNull()?.toLongOrNull() ?: fallbackId
+        }
+        val name = decks.optJSONObject(id.toString())?.optString("name")
+            ?.takeIf { it.isNotBlank() } ?: "Imported deck"
+        return DeckInfo(id, name)
     }
 
     private fun Cursor.long(column: String): Long = getLong(getColumnIndexOrThrow(column))
