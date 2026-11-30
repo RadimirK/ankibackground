@@ -2,7 +2,12 @@ package com.ankibackground.audio
 
 import android.content.Context
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.zip.ZipFile
 
 /**
@@ -11,7 +16,8 @@ import java.util.zip.ZipFile
  */
 class AudioAssetStore(context: Context) {
     private val root: File = context.filesDir
-    val mediaDir: File = File(root, "media").apply { mkdirs() }
+    private val legacyMediaDir: File = File(root, "media")
+    val mediaDir: File = File(root, "media-sha256").apply { mkdirs() }
     val ttsDir: File = File(root, "tts").apply { mkdirs() }
 
     fun absolute(relativePath: String?): File? {
@@ -27,44 +33,65 @@ class AudioAssetStore(context: Context) {
     fun ttsFile(cacheKey: String): File = File(ttsDir, "$cacheKey.wav")
 
     /**
-     * Extracts one media entry from the archive. Returns the app-relative path, or null when the
-     * entry is absent/unreadable.
+     * Reuses an identical recording or stores it under its content hash. Existing card recordings
+     * stay available until the import commits. Returns null for a missing or empty entry.
      */
     fun storeFromZip(zip: ZipFile, entryName: String, originalName: String): String? {
-        val safeName = sanitize(originalName)
-        if (safeName.isBlank()) return null
-        val target = File(mediaDir, safeName)
-        if (target.isFile && target.length() > 0L) return relative(target)
-        val entry = zip.getEntry(entryName) ?: return null
-        val temp = File(mediaDir, "$safeName.part")
+        val entry = zip.getEntry(entryName)?.takeUnless { it.isDirectory } ?: return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        val temp = File.createTempFile("import-", ".part", mediaDir)
         return try {
-            zip.getInputStream(entry).use { input ->
-                FileOutputStream(temp).use { output -> input.copyTo(output) }
+            DigestInputStream(zip.getInputStream(entry), digest).use { input ->
+                temp.outputStream().use { output -> input.copyTo(output) }
             }
-            if (temp.length() <= 0L) {
-                temp.delete()
-                null
-            } else {
-                if (target.exists()) target.delete()
-                if (!temp.renameTo(target)) {
-                    temp.copyTo(target, overwrite = true)
-                    temp.delete()
-                }
-                relative(target)
+            if (temp.length() == 0L) return null
+
+            val contents = digest.digest()
+            val originalBasename = originalName.substringAfterLast('/').substringAfterLast('\\')
+            val legacyName = originalBasename.replace(LEGACY_UNSAFE_CHARACTER, "_")
+            val legacy = File(legacyMediaDir, legacyName)
+            if (legacy.isFile && legacy.length() == temp.length() && hasDigest(legacy, contents)) {
+                return relative(legacy)
             }
-        } catch (_: Exception) {
+
+            val hash = contents.joinToString("") { "%02x".format(it) }
+            val extension = originalBasename.substringAfterLast('.', "")
+                .takeIf { MEDIA_EXTENSION.matches(it) }
+                ?.lowercase(Locale.ROOT)
+            val filename = if (extension == null) hash else "$hash.$extension"
+            val target = File(mediaDir, filename)
+            if (!target.isFile || target.length() != temp.length()) {
+                Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE)
+            }
+            relative(target)
+        } finally {
             temp.delete()
-            null
         }
     }
 
     fun deleteCache() {
         ttsDir.listFiles()?.forEach { it.delete() }
         mediaDir.listFiles()?.forEach { it.delete() }
+        legacyMediaDir.listFiles()?.forEach { it.delete() }
     }
 
-    private fun sanitize(name: String): String {
-        val base = name.substringAfterLast('/').substringAfterLast('\\')
-        return base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+    private fun hasDigest(file: File, expected: ByteArray): Boolean = try {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        digest.digest().contentEquals(expected)
+    } catch (_: IOException) {
+        false
+    }
+
+    private companion object {
+        val LEGACY_UNSAFE_CHARACTER = Regex("[^A-Za-z0-9._-]")
+        val MEDIA_EXTENSION = Regex("[A-Za-z0-9]{1,16}")
     }
 }

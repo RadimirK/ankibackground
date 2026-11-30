@@ -1,12 +1,7 @@
 package com.ankibackground.session
 
-import android.content.Context
 import androidx.room.withTransaction
-import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.audio.AudioPlayer
-import com.ankibackground.audio.AudioPreparer
-import com.ankibackground.audio.TtsManager
-import com.ankibackground.audio.TtsState
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CardEntity
@@ -27,8 +22,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.File
-import java.util.Locale
 import java.util.UUID
 
 enum class Phase { IDLE, LOADING, QUESTION, ANSWER, PAUSED, FINISHED, ERROR }
@@ -57,12 +50,10 @@ data class SessionSnapshot(
  * The single owner of study-session logic. Commands arrive from the UI, the foreground service
  * (notification) and the accessibility service. All state transitions are serialized by a mutex.
  */
-class SessionEngine(
-    private val context: Context,
+class SessionEngine internal constructor(
     private val db: AppDatabase,
     private val settings: SettingsRepository,
-    private val store: AudioAssetStore,
-    private val tts: TtsManager,
+    private val audio: SessionAudio,
     private val scope: CoroutineScope
 ) {
     private val _state = MutableStateFlow(SessionSnapshot())
@@ -199,19 +190,25 @@ class SessionEngine(
     private suspend fun startNewSessionLocked() {
         val now = System.currentTimeMillis()
         val today = StudyDay.key(now)
-        val currentSettings = settings.current()
-        val due = db.cardDao().dueCards(now)
-        val introduced = db.cardDao().introducedOn(today)
-        val newCards = db.cardDao().newCards()
-        val queue = QueuePolicy.build(due, newCards, introduced, currentSettings.dailyNewLimit)
-        val first = queue.firstOrNull()
+        val newCardLimit = settings.current().dailyNewLimit
+        val (first, row) = db.withTransaction {
+            val card = QueuePolicy.next(db.cardDao(), now, today, newCardLimit)
+            val session = if (card == null) {
+                SessionStateEntity(finishedAt = now, sessionStartedAt = now)
+            } else {
+                SessionStateEntity(
+                    active = true,
+                    cardId = card.id,
+                    presentationId = UUID.randomUUID().toString(),
+                    presentationStartedAt = now,
+                    sessionStartedAt = now,
+                    deckId = card.deckId
+                )
+            }
+            db.sessionDao().put(session)
+            card to session
+        }
         if (first == null) {
-            val row = SessionStateEntity(
-                active = false,
-                finishedAt = now,
-                sessionStartedAt = now
-            )
-            db.sessionDao().put(row)
             currentCard = null
             _state.value = SessionSnapshot(
                 phase = Phase.FINISHED,
@@ -219,32 +216,18 @@ class SessionEngine(
                 sessionStartedAt = now,
                 message = "No cards are due right now. Come back when the next review is scheduled."
             )
-            playFinishPhrase(AudioPreparer.FINISH_PHRASE)
+            playFinishPhrase(manual = false)
             onSessionFinished?.invoke()
             return
         }
 
-        val presentationId = UUID.randomUUID().toString()
-        val row = SessionStateEntity(
-            active = true,
-            cardId = first.id,
-            side = Side.QUESTION.name,
-            presentationId = presentationId,
-            presentationStartedAt = now,
-            paused = false,
-            sessionStartedAt = now,
-            deckId = first.deckId
-        )
-        db.withTransaction {
-            db.sessionDao().put(row)
-        }
         currentCard = first
         _state.value = snapshotFor(
             card = first,
             phase = Phase.QUESTION,
             side = Side.QUESTION,
             paused = false,
-            presentationId = presentationId,
+            presentationId = row.presentationId,
             row = row
         )
         playSide(Side.QUESTION)
@@ -304,17 +287,6 @@ class SessionEngine(
 
         val scheduled = FsrsScheduler.schedule(card, rating, now)
         val wasNew = card.isNew
-        val updatedCard = card.copy(
-            fsrsState = scheduled.state,
-            fsrsStep = scheduled.step,
-            stability = scheduled.stability,
-            difficulty = scheduled.difficulty,
-            due = scheduled.due,
-            lastReview = scheduled.lastReview,
-            reps = scheduled.reps,
-            lapses = scheduled.lapses,
-            updatedAt = now
-        )
         val review = ReviewEntity(
             presentationId = row.presentationId ?: return,
             cardId = card.id,
@@ -343,15 +315,27 @@ class SessionEngine(
             val inserted = db.reviewDao().insert(review)
             if (inserted == -1L) return@withTransaction
             committed = true
-            db.cardDao().update(updatedCard)
+            val cards = db.cardDao()
+            cards.updateSchedule(
+                id = card.id,
+                state = scheduled.state,
+                step = scheduled.step,
+                stability = scheduled.stability,
+                difficulty = scheduled.difficulty,
+                due = scheduled.due,
+                lastReview = scheduled.lastReview,
+                reps = scheduled.reps,
+                lapses = scheduled.lapses,
+                updatedAt = now
+            )
             // A new card counts against the daily limit only once it has actually been graded.
             // Abandoning an ungraded presentation must not hide the card until tomorrow.
-            if (wasNew) db.cardDao().markIntroduced(card.id, today)
+            if (wasNew) cards.markIntroduced(card.id, today)
 
             val reviewed = row.reviewedCount + 1
             val good = row.goodCount + if (rating == Rating.GOOD) 1 else 0
             val again = row.againCount + if (rating == Rating.AGAIN) 1 else 0
-            val next = pickNextLocked(now, today, newCardLimit, excludeId = card.id)
+            val next = QueuePolicy.next(cards, now, today, newCardLimit, excludeId = card.id)
             if (next == null) {
                 nextRow = row.copy(
                     active = false,
@@ -409,23 +393,9 @@ class SessionEngine(
                 row = nextRow,
                 message = "Session complete."
             )
-            playFinishPhrase(AudioPreparer.FINISH_PHRASE)
+            playFinishPhrase(manual = false)
             onSessionFinished?.invoke()
         }
-    }
-
-    private suspend fun pickNextLocked(
-        now: Long,
-        today: String,
-        dailyNewLimit: Int,
-        excludeId: Long
-    ): CardEntity? {
-        val due = db.cardDao().dueCards(now).firstOrNull { it.id != excludeId }
-        if (due != null) return due
-        val introduced = db.cardDao().introducedOn(today)
-        val allowed = (dailyNewLimit - introduced).coerceAtLeast(0)
-        if (allowed <= 0) return null
-        return db.cardDao().newCards().firstOrNull { it.id != excludeId }
     }
 
     private suspend fun pauseLocked(reason: String?) {
@@ -451,9 +421,7 @@ class SessionEngine(
             row,
             if (manual) "Session ended." else "Session complete."
         )
-        playFinishPhrase(
-            if (manual) AudioPreparer.ENDED_PHRASE else AudioPreparer.FINISH_PHRASE
-        )
+        playFinishPhrase(manual)
         onSessionFinished?.invoke()
     }
 
@@ -490,20 +458,7 @@ class SessionEngine(
             )
             return
         }
-        val files: List<File> = if (side == Side.QUESTION) {
-            listOfNotNull(
-                store.absolute(card.wordAudioPath) ?: store.absolute(card.wordTtsPath)
-            )
-        } else {
-            val answers = JsonCodec.list(card.answerAudioPathsJson)
-                .mapNotNull { store.absolute(it) }
-                .toMutableList()
-            if (cachedSettings.playExamples) {
-                (store.absolute(card.exampleAudioPath) ?: store.absolute(card.exampleTtsPath))
-                    ?.let { answers += it }
-            }
-            answers
-        }
+        val files = audio.filesForSide(card, side, cachedSettings.playExamples)
         if (files.isEmpty()) {
             _state.value = _state.value.copy(
                 message = if (side == Side.QUESTION) {
@@ -527,19 +482,10 @@ class SessionEngine(
         )
     }
 
-    private fun playFinishPhrase(phrase: String) {
-        val ready = tts.state.value as? TtsState.Ready ?: return
+    private fun playFinishPhrase(manual: Boolean) {
         val audioPlayer = player ?: return
-        val file = tts.cachedFile(
-            store,
-            phrase,
-            Locale.US,
-            ready.englishVoice.name,
-            cachedSettings.ttsRate
-        )
-        if (file.isFile && file.length() > 0L) {
-            audioPlayer.play(listOf(file), onEnded = { }, onError = { })
-        }
+        val file = audio.finishFile(manual, cachedSettings.ttsRate) ?: return
+        audioPlayer.play(listOf(file), onEnded = { }, onError = { })
     }
 
     private fun snapshotFor(

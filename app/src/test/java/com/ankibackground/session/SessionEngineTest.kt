@@ -2,9 +2,7 @@ package com.ankibackground.session
 
 import android.content.Context
 import androidx.room.Room
-import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.audio.AudioPlayer
-import com.ankibackground.audio.TtsManager
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.SettingsRepository
@@ -33,12 +31,17 @@ import java.io.File
 class SessionEngineTest {
     private lateinit var context: Context
     private lateinit var db: AppDatabase
-    private lateinit var store: AudioAssetStore
     private lateinit var settings: SettingsRepository
-    private lateinit var tts: TtsManager
     private lateinit var scope: CoroutineScope
     private lateinit var engine: SessionEngine
     private lateinit var player: FakePlayer
+
+    private val audio = object : SessionAudio {
+        override fun filesForSide(card: CardEntity, side: Side, playExamples: Boolean) =
+            listOf(File("test.mp3"))
+
+        override fun finishFile(manual: Boolean, ttsRate: Float): File? = null
+    }
 
     private class FakePlayer : AudioPlayer {
         var playCount = 0
@@ -56,18 +59,12 @@ class SessionEngineTest {
     fun setUp() = runBlocking {
         context = RuntimeEnvironment.getApplication()
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
-        store = AudioAssetStore(context)
         settings = SettingsRepository(context)
-        tts = TtsManager(context) { settings.current() }
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        engine = SessionEngine(context, db, settings, store, tts, scope)
+        engine = SessionEngine(db, settings, audio, scope)
         player = FakePlayer()
         engine.attachPlayer(player)
 
-        val audio = File(store.mediaDir, "test.mp3").apply {
-            writeBytes(byteArrayOf(1, 2, 3, 4))
-        }
-        val audioPath = store.relative(audio)
         for (index in 1..3) {
             db.cardDao().insert(
                 CardEntity(
@@ -82,9 +79,7 @@ class SessionEngineTest {
                     formsJson = "[]",
                     definitionsJson = "[\"meaning $index\"]",
                     example = "",
-                    translation = "translation $index",
-                    wordAudioPath = audioPath,
-                    answerAudioPathsJson = "[\"$audioPath\"]"
+                    translation = "translation $index"
                 )
             )
         }
@@ -124,6 +119,62 @@ class SessionEngineTest {
     }
 
     @Test
+    fun gradingANewCardAppliesTheDailyLimitBeforeAdvancing() = runBlocking {
+        val previousLimit = settings.current().dailyNewLimit
+        settings.setDailyNewLimit(1)
+        try {
+            engine.startSession()
+            val question = await { it.phase == Phase.QUESTION }
+            engine.reveal(question.presentationId)
+            val answer = await { it.phase == Phase.ANSWER }
+
+            engine.grade(answer.presentationId, Rating.GOOD)
+            val finished = await { it.phase == Phase.FINISHED }
+            assertEquals(1, finished.reviewed)
+            assertEquals(1, finished.good)
+            assertEquals(0, finished.again)
+            assertEquals(2, db.cardDao().newCount())
+            val review = db.reviewDao().byPresentation(answer.presentationId!!)!!
+            assertEquals(1, db.cardDao().introducedOn(review.studyDay))
+
+            engine.startSession()
+            val noCards = await { it.phase == Phase.FINISHED && it.reviewed == 0 }
+            assertEquals(false, noCards.active)
+            assertEquals(null, db.sessionDao().get()!!.cardId)
+        } finally {
+            settings.setDailyNewLimit(previousLimit)
+        }
+    }
+
+    @Test
+    fun gradingPreservesAudioPreparedDuringThePresentation() = runBlocking {
+        engine.startSession()
+        val question = await { it.phase == Phase.QUESTION }
+        engine.reveal(question.presentationId)
+        val answer = await { it.phase == Phase.ANSWER }
+
+        val cardId = requireNotNull(answer.cardId)
+        db.cardDao().updateAudio(
+            id = cardId,
+            wordTtsPath = "tts/new-word.mp3",
+            exampleTtsPath = "tts/new-example.mp3",
+            answerPathsJson = "[\"tts/new-answer.mp3\"]",
+            signature = "new-signature",
+            preparedAt = 123L
+        )
+        engine.grade(answer.presentationId, Rating.GOOD)
+        await { it.phase == Phase.QUESTION && it.presentationId != answer.presentationId }
+
+        val saved = requireNotNull(db.cardDao().byId(cardId))
+        assertEquals(1, saved.reps)
+        assertEquals("tts/new-word.mp3", saved.wordTtsPath)
+        assertEquals("tts/new-example.mp3", saved.exampleTtsPath)
+        assertEquals("[\"tts/new-answer.mp3\"]", saved.answerAudioPathsJson)
+        assertEquals("new-signature", saved.audioSignature)
+        assertEquals(123L, saved.audioPreparedAt)
+    }
+
+    @Test
     fun pausedAnswerSideIsRestoredAndRequiresExplicitResume() = runBlocking {
         engine.startSession()
         val question = await { it.phase == Phase.QUESTION && it.presentationId != null }
@@ -139,7 +190,7 @@ class SessionEngineTest {
         // Simulate process death: a new engine sees only the persisted row.
         engine.detachPlayer()
         val restartedPlayer = FakePlayer()
-        val restarted = SessionEngine(context, db, settings, store, tts, scope)
+        val restarted = SessionEngine(db, settings, audio, scope)
         restarted.attachPlayer(restartedPlayer)
         restarted.startSession()
 

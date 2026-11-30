@@ -16,6 +16,7 @@ import com.ankibackground.data.ImportStateEntity
 import com.ankibackground.data.SessionStateEntity
 import com.ankibackground.session.SessionService
 import com.ankibackground.session.SessionSnapshot
+import com.ankibackground.srs.QueuePolicy
 import com.ankibackground.srs.StudyDay
 import io.github.openspacedrepetition.Rating
 import kotlinx.coroutines.delay
@@ -107,7 +108,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) { session, importState, prep, tts -> LibraryExtra(session, importState, prep, tts) }
 
     val library: StateFlow<LibraryUi> = combine(baseFlow, extraFlow) { base, extra ->
-        val allowedNew = (base.settings.dailyNewLimit - base.counts.introducedToday).coerceAtLeast(0)
+        val allowedNew = QueuePolicy.remainingNew(base.settings.dailyNewLimit, base.counts.introducedToday)
         LibraryUi(
             deck = base.deck,
             total = base.counts.total,

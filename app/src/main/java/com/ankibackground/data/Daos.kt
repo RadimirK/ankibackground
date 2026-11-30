@@ -18,11 +18,17 @@ interface CardDao {
     @Query("SELECT * FROM cards WHERE sourceKey = :sourceKey")
     suspend fun bySourceKey(sourceKey: String): CardEntity?
 
-    @Query("SELECT * FROM cards WHERE fsrsState != 0 AND due <= :now ORDER BY due, sortIndex, id")
-    suspend fun dueCards(now: Long): List<CardEntity>
+    @Query(
+        "SELECT * FROM cards WHERE fsrsState != 0 AND due <= :now " +
+            "AND (:excludeId IS NULL OR id != :excludeId) ORDER BY due, sortIndex, id LIMIT 1"
+    )
+    suspend fun nextDue(now: Long, excludeId: Long?): CardEntity?
 
-    @Query("SELECT * FROM cards WHERE fsrsState = 0 ORDER BY sortIndex, id")
-    suspend fun newCards(): List<CardEntity>
+    @Query(
+        "SELECT * FROM cards WHERE fsrsState = 0 AND (:excludeId IS NULL OR id != :excludeId) " +
+            "ORDER BY sortIndex, id LIMIT 1"
+    )
+    suspend fun nextNew(excludeId: Long?): CardEntity?
 
     @Query("SELECT COUNT(*) FROM cards WHERE introducedOn = :day")
     suspend fun introducedOn(day: String): Int
@@ -62,6 +68,24 @@ interface CardDao {
 
     @Update
     suspend fun update(card: CardEntity)
+
+    @Query(
+        "UPDATE cards SET fsrsState = :state, fsrsStep = :step, stability = :stability, " +
+            "difficulty = :difficulty, due = :due, lastReview = :lastReview, reps = :reps, " +
+            "lapses = :lapses, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateSchedule(
+        id: Long,
+        state: Int,
+        step: Int?,
+        stability: Double?,
+        difficulty: Double?,
+        due: Long,
+        lastReview: Long,
+        reps: Int,
+        lapses: Int,
+        updatedAt: Long
+    )
 
     @Query("UPDATE cards SET introducedOn = :day WHERE id = :id AND introducedOn IS NULL")
     suspend fun markIntroduced(id: Long, day: String)

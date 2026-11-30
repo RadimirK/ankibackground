@@ -1,5 +1,6 @@
 package com.ankibackground.audio
 
+import androidx.room.withTransaction
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.JsonCodec
@@ -109,16 +110,18 @@ class AudioPreparer(
             )
         }
 
-        val preparedNow = cards.count { isPrepared(it, signature) }
+        val currentCards = db.cardDao().all()
+        val preparedNow = currentCards.count { isPrepared(it, signature) }
         _state.value = PrepProgress(
             running = false,
-            total = cards.size,
+            total = currentCards.size,
             done = preparedNow,
             failed = failed,
-            message = if (failed == 0) {
-                "Offline audio is ready for all ${cards.size} cards."
-            } else {
-                "$failed card(s) could not be prepared. Check the TTS voice and try again."
+            message = when {
+                preparedNow == currentCards.size ->
+                    "Offline audio is ready for all ${currentCards.size} cards."
+                failed == 0 -> "Cards changed during preparation. Continue preparing offline audio."
+                else -> "$failed card(s) could not be prepared. Check the error details and try again."
             },
             errors = errors.takeLast(10),
             signature = signature,
@@ -196,14 +199,21 @@ class AudioPreparer(
             exampleTtsPath = store.relative(file)
         }
 
-        db.cardDao().updateAudio(
-            id = card.id,
-            wordTtsPath = wordTtsPath,
-            exampleTtsPath = exampleTtsPath,
-            answerPathsJson = JsonCodec.encodeList(answerPaths),
-            signature = signature,
-            preparedAt = System.currentTimeMillis()
-        )
+        db.withTransaction {
+            val dao = db.cardDao()
+            val current = dao.byId(card.id)
+            check(current != null && current.hasSameAudioInputs(card)) {
+                "Card changed during audio preparation"
+            }
+            dao.updateAudio(
+                id = card.id,
+                wordTtsPath = wordTtsPath,
+                exampleTtsPath = exampleTtsPath,
+                answerPathsJson = JsonCodec.encodeList(answerPaths),
+                signature = signature,
+                preparedAt = System.currentTimeMillis()
+            )
+        }
     }
 
     fun isPrepared(card: CardEntity, signature: String): Boolean {
@@ -221,3 +231,9 @@ class AudioPreparer(
         const val ENDED_PHRASE = "Session ended."
     }
 }
+
+internal fun CardEntity.hasSameAudioInputs(other: CardEntity): Boolean =
+    word == other.word && front == other.front && formsJson == other.formsJson &&
+        definitionsJson == other.definitionsJson && example == other.example &&
+        translation == other.translation && wordAudioPath == other.wordAudioPath &&
+        exampleAudioPath == other.exampleAudioPath

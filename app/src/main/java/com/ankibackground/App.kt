@@ -9,6 +9,7 @@ import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.SettingsRepository
 import com.ankibackground.importer.ApkgImporter
 import com.ankibackground.session.SessionEngine
+import com.ankibackground.session.StoredSessionAudio
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,7 +33,7 @@ class AppGraph(context: Context) {
     val tts = TtsManager(appContext) { settings.current() }
     val preparer = AudioPreparer(db, store, tts, settings, scope)
     val importer = ApkgImporter(appContext, db, store, scope)
-    val engine = SessionEngine(appContext, db, settings, store, tts, scope)
+    val engine = SessionEngine(db, settings, StoredSessionAudio(store, tts), scope)
 
     fun cardDao() = db.cardDao()
     fun importDao() = db.importDao()

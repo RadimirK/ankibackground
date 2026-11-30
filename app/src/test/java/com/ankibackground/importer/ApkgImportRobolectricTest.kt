@@ -1,24 +1,31 @@
 package com.ankibackground.importer
 
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import androidx.room.Room
 import com.ankibackground.audio.AudioAssetStore
 import com.ankibackground.data.AppDatabase
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONObject
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
- * JVM integration test against the shipped 177 MB archive. It is skipped unless the build is run
- * with -PapkgTest=true, so the normal fast unit-test run does not copy 2,000 media files.
+ * JVM integration tests. The shipped 177 MB archive test is skipped unless the build is run
+ * with -PapkgTest=true.
  *
  *   ./gradlew :app:testDebugUnitTest -PapkgTest=true \
  *     --tests '*ApkgImportRobolectricTest'
@@ -26,6 +33,79 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ApkgImportRobolectricTest {
+    @Test
+    fun reimportRefreshesChangedAudioAndKeepsOtherRecordingReferences() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val store = AudioAssetStore(context)
+            val importer = ApkgImporter(context, db, store, this)
+            val wordName = "voice one.mp3"
+            val exampleName = "voice_one.mp3"
+            val edited = FixtureCard("edited", wordName, exampleName)
+            val other = FixtureCard("other", wordName, exampleName)
+
+            val legacyRecording = File(context.filesDir, "media/$exampleName").apply {
+                parentFile!!.mkdirs()
+                writeText("first")
+            }
+            val initial = createArchive(context, listOf(edited, other), mapOf(
+                wordName to "first", exampleName to "other"
+            ))
+            importer.import(Uri.fromFile(initial), initial.name)
+            val before = checkNotNull(db.cardDao().bySourceKey("edited:0"))
+            assertEquals(store.relative(legacyRecording), before.wordAudioPath)
+            assertNotEquals(before.wordAudioPath, before.exampleAudioPath)
+            assertEquals("first", store.absolute(before.wordAudioPath)?.readText())
+            assertEquals("other", store.absolute(before.exampleAudioPath)?.readText())
+
+            val prepared = before.copy(
+                wordTtsPath = "tts/word.wav",
+                exampleTtsPath = "tts/example.wav",
+                answerAudioPathsJson = "[\"tts/answer.wav\"]",
+                audioSignature = "fixture-voice",
+                audioPreparedAt = 123L,
+                reps = 4
+            )
+            db.cardDao().update(prepared)
+            importer.import(Uri.fromFile(initial), initial.name)
+            val unchanged = checkNotNull(db.cardDao().byId(before.id))
+            assertEquals(prepared.copy(updatedAt = unchanged.updatedAt), unchanged)
+
+            val revision = createArchive(context, listOf(edited), mapOf(
+                wordName to "after", exampleName to "other"
+            ))
+            importer.import(Uri.fromFile(revision), initial.name)
+            val after = checkNotNull(db.cardDao().byId(before.id))
+            assertNotEquals(before.wordAudioPath, after.wordAudioPath)
+            assertEquals("after", store.absolute(after.wordAudioPath)?.readText())
+            assertEquals(before.exampleAudioPath, after.exampleAudioPath)
+            assertEquals("other", store.absolute(after.exampleAudioPath)?.readText())
+            assertNull(after.wordTtsPath)
+            assertNull(after.exampleTtsPath)
+            assertNull(after.answerAudioPathsJson)
+            assertNull(after.audioSignature)
+            assertNull(after.audioPreparedAt)
+            assertEquals(4, after.reps)
+
+            val unaffected = checkNotNull(db.cardDao().bySourceKey("other:0"))
+            assertEquals(before.wordAudioPath, unaffected.wordAudioPath)
+            assertEquals("first", store.absolute(unaffected.wordAudioPath)?.readText())
+
+            db.cardDao().update(after.copy(audioSignature = "fixture-voice"))
+            val incomplete = createArchive(
+                context, listOf(edited.copy(wordAudio = null)), mapOf(exampleName to null)
+            )
+            importer.import(Uri.fromFile(incomplete), initial.name)
+            val removed = checkNotNull(db.cardDao().byId(before.id))
+            assertNull(removed.wordAudioPath)
+            assertNull(removed.audioSignature)
+            assertEquals(after.exampleAudioPath, removed.exampleAudioPath)
+        } finally {
+            db.close()
+        }
+    }
+
     @Test
     fun importsTheRealArchiveAndPreservesResearchStateOnReimport() = runBlocking {
         assumeTrue("Run with -PapkgTest=true", System.getProperty("apkgTest") == "true")
@@ -55,8 +135,6 @@ class ApkgImportRobolectricTest {
             assertNotNull(sample.exampleAudioPath)
             assertTrue(store.exists(sample.wordAudioPath))
             assertTrue(store.exists(sample.exampleAudioPath))
-            assertTrue(File(store.mediaDir, "DE1K_haben_word.mp3").isFile)
-            assertTrue(File(store.mediaDir, "DE1K_haben_sentence.mp3").isFile)
 
             val scheduled = sample.copy(
                 fsrsState = 2,
@@ -79,12 +157,66 @@ class ApkgImportRobolectricTest {
             val after = db.cardDao().byId(sample.id)
             assertNotNull(after)
             assertEquals(2, after!!.fsrsState)
+            assertEquals(sample.wordAudioPath, after.wordAudioPath)
+            assertEquals(sample.exampleAudioPath, after.exampleAudioPath)
             assertEquals(10.0, after.stability!!, 0.0)
             assertEquals(4, after.reps)
             assertEquals(1_800_000_000_000L, after.due)
             assertEquals("2026-01-01", after.introducedOn)
         } finally {
             db.close()
+        }
+    }
+
+    private data class FixtureCard(val guid: String, val wordAudio: String?, val exampleAudio: String?)
+
+    private fun createArchive(context: Context, cards: List<FixtureCard>, media: Map<String, String?>): File {
+        val collection = File.createTempFile("collection-", ".sqlite", context.cacheDir)
+        try {
+            SQLiteDatabase.openOrCreateDatabase(collection, null).use { db ->
+                db.execSQL("CREATE TABLE notes (id INTEGER, guid TEXT, flds TEXT)")
+                db.execSQL("CREATE TABLE cards (id INTEGER, nid INTEGER, ord INTEGER, did INTEGER, due INTEGER)")
+                db.execSQL("CREATE TABLE col (decks TEXT)")
+                db.execSQL("INSERT INTO col VALUES (?)", arrayOf("""{"1":{"name":"Fixture"}}"""))
+                for ((index, card) in cards.withIndex()) {
+                    val id = index + 1
+                    val fields = MutableList(14) { "" }
+                    fields[0] = id.toString()
+                    fields[1] = "haben"
+                    fields[7] = "to have"
+                    fields[10] = "Ich habe Zeit."
+                    fields[11] = "I have time."
+                    fields[12] = card.wordAudio?.let { "[sound:$it]" }.orEmpty()
+                    fields[13] = card.exampleAudio?.let { "[sound:$it]" }.orEmpty()
+                    db.execSQL("INSERT INTO notes VALUES (?, ?, ?)", arrayOf(
+                        id, card.guid, fields.joinToString(DeckParser.FIELD_SEPARATOR.toString())
+                    ))
+                    db.execSQL("INSERT INTO cards VALUES (?, ?, 0, 1, ?)", arrayOf(id, id, id))
+                }
+            }
+
+            val archive = File.createTempFile("fixture-", ".apkg", context.cacheDir)
+            ZipOutputStream(archive.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("collection.anki2"))
+                collection.inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+                val names = JSONObject()
+                for ((index, entry) in media.entries.withIndex()) {
+                    val entryName = index.toString()
+                    names.put(entryName, entry.key)
+                    if (entry.value != null) {
+                        zip.putNextEntry(ZipEntry(entryName))
+                        zip.write(entry.value!!.toByteArray())
+                        zip.closeEntry()
+                    }
+                }
+                zip.putNextEntry(ZipEntry("media"))
+                zip.write(names.toString().toByteArray())
+                zip.closeEntry()
+            }
+            return archive
+        } finally {
+            collection.delete()
         }
     }
 }

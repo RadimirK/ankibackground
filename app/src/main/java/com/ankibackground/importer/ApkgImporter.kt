@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import androidx.room.withTransaction
 import com.ankibackground.audio.AudioAssetStore
+import com.ankibackground.audio.hasSameAudioInputs
 import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.DeckEntity
@@ -113,21 +114,24 @@ class ApkgImporter(
 
                 val prepared = mutableListOf<PreparedCard>()
                 var mediaCount = 0
+                val extractedMedia = mutableMapOf<String, String?>()
+                fun extractMedia(name: String?): String? {
+                    if (name == null) return null
+                    val entry = mediaMap[name] ?: return null
+                    if (name !in extractedMedia) {
+                        extractedMedia[name] = store.storeFromZip(zip, entry, name)
+                            ?.also { mediaCount++ }
+                    }
+                    return extractedMedia[name]
+                }
+
                 for ((index, row) in rows.withIndex()) {
                     val fields = DeckParser.parse(row.flds, row.sortIndexFallback)
-                    val wordAudioEntry = fields.wordAudio?.let { mediaMap[it] }
-                    val exampleAudioEntry = fields.exampleAudio?.let { mediaMap[it] }
-                    val wordAudioPath = if (wordAudioEntry != null) {
-                        store.storeFromZip(zip, wordAudioEntry, fields.wordAudio!!)?.also { mediaCount++ }
-                    } else null
-                    val exampleAudioPath = if (exampleAudioEntry != null) {
-                        store.storeFromZip(zip, exampleAudioEntry, fields.exampleAudio!!)?.also { mediaCount++ }
-                    } else null
                     prepared += PreparedCard(
                         row = row,
                         fields = fields,
-                        wordAudioPath = wordAudioPath,
-                        exampleAudioPath = exampleAudioPath
+                        wordAudioPath = extractMedia(fields.wordAudio),
+                        exampleAudioPath = extractMedia(fields.exampleAudio)
                     )
                     if (index % 25 == 0 || index == total - 1) {
                         _state.value = ImportProgress(
@@ -149,13 +153,6 @@ class ApkgImporter(
                         val formsJson = JsonCodec.encodeList(p.fields.forms)
                         val sourceKey = "${p.row.guid}:${p.row.ord}"
                         val existing = db.cardDao().bySourceKey(sourceKey)
-                        val contentChanged = existing == null ||
-                            existing.word != p.fields.word ||
-                            existing.front != p.fields.front ||
-                            existing.formsJson != formsJson ||
-                            existing.definitionsJson != definitionsJson ||
-                            existing.example != p.fields.example ||
-                            existing.translation != p.fields.translation
 
                         val base = existing ?: CardEntity(
                             sourceKey = sourceKey,
@@ -170,7 +167,9 @@ class ApkgImporter(
                             example = p.fields.example,
                             translation = p.fields.translation
                         )
-                        val entity = base.copy(
+                        // Keep the existing recording when a declared asset is missing from the
+                        // archive. Removing the sound tag explicitly clears the recording.
+                        val imported = base.copy(
                             deckId = deckInfo.id,
                             sourceKey = sourceKey,
                             noteId = p.row.noteId,
@@ -183,15 +182,19 @@ class ApkgImporter(
                             definitionsJson = definitionsJson,
                             example = p.fields.example,
                             translation = p.fields.translation,
-                            wordAudioPath = p.wordAudioPath ?: base.wordAudioPath,
-                            exampleAudioPath = p.exampleAudioPath ?: base.exampleAudioPath,
-                            wordTtsPath = if (contentChanged) null else base.wordTtsPath,
-                            exampleTtsPath = if (contentChanged) null else base.exampleTtsPath,
-                            answerAudioPathsJson = if (contentChanged) null else base.answerAudioPathsJson,
-                            audioSignature = if (contentChanged) null else base.audioSignature,
-                            audioPreparedAt = if (contentChanged) null else base.audioPreparedAt,
+                            wordAudioPath = p.fields.wordAudio?.let { p.wordAudioPath ?: base.wordAudioPath },
+                            exampleAudioPath = p.fields.exampleAudio?.let { p.exampleAudioPath ?: base.exampleAudioPath },
                             updatedAt = now
                         )
+                        val entity = if (existing != null && !imported.hasSameAudioInputs(existing)) {
+                            imported.copy(
+                                wordTtsPath = null,
+                                exampleTtsPath = null,
+                                answerAudioPathsJson = null,
+                                audioSignature = null,
+                                audioPreparedAt = null
+                            )
+                        } else imported
                         if (existing == null) {
                             db.cardDao().insert(entity)
                             inserted++
