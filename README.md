@@ -23,12 +23,12 @@ export ANDROID_HOME=$HOME/android-sdk     # или путь к вашему Andr
 
 Файл `local.properties` с жёстко заданным путем в репозиторий не входит: путь к SDK задаётся через `ANDROID_HOME` (при желании создайте `local.properties` с `sdk.dir=...`).
 
-Готовый APK: `dist/AnkiBackground-1.0.0-debug.apk` (копия `app/build/outputs/apk/debug/app-debug.apk`). Он подписан отладочным ключом и пригоден для установки через `adb install -r` или боковую загрузку. Для публикации сгенерируйте собственный release-ключ.
+Готовый APK лежит в `dist/AnkiBackground-1.0.1-debug.apk`. Он подписан отладочным ключом и пригоден для установки через `adb install -r` или боковую загрузку. Для публикации сгенерируйте собственный release-ключ.
 
 Установка:
 
 ```bash
-adb install -r dist/AnkiBackground-1.0.0-debug.apk
+adb install -r dist/AnkiBackground-1.0.1-debug.apk
 ```
 
 ## Первый запуск
