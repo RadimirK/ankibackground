@@ -93,8 +93,8 @@ fun SettingsScreen(viewModel: AppViewModel, onBack: () -> Unit) {
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (decks.size > 1) {
-                item {
+            item(key = "deck-selector") {
+                if (decks.size > 1) {
                     DeckSelector(
                         decks, library.deck?.id,
                         enabled = !library.sessionActive && !library.importing && !prep.status.working,
