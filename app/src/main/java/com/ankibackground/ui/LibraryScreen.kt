@@ -93,13 +93,16 @@ fun LibraryScreen(
     val decks by viewModel.decks.collectAsStateWithLifecycle(initialValue = emptyList())
     val importProgress = viewModel.importProgress.collectAsStateWithLifecycle()
     val prepProgress = viewModel.prepProgress.collectAsStateWithLifecycle()
+    val opening by remember(library) {
+        derivedStateOf(structuralEqualityPolicy()) { library.value.opening }
+    }
     val hasDeck by remember(library) {
         derivedStateOf(structuralEqualityPolicy()) { library.value.hasDeck }
     }
     val showPreparation by remember(library, prepProgress) {
         derivedStateOf(structuralEqualityPolicy()) {
             val prep = prepProgress.value
-            !library.value.audioReady || prep.status.working || prep.failed > 0 ||
+            (!library.value.checkingAudio && !library.value.audioReady) || prep.status.working || prep.failed > 0 ||
                 prep.status == PrepStatus.PAUSED || prep.errors.isNotEmpty() || prep.message != null
         }
     }
@@ -149,7 +152,7 @@ fun LibraryScreen(
                     .semantics { heading() },
                 style = MaterialTheme.typography.displaySmall
             )
-            if (hasDeck) {
+            if (opening || hasDeck) {
                 DeckCard(
                     libraryState = library,
                     decks = decks,
@@ -215,7 +218,7 @@ private fun DeckMenu(
 private data class DeckCardUi(
     val deckId: Long?,
     val name: String,
-    val total: Int,
+    val total: Int?,
     val startEnabled: Boolean,
     val startLabel: String,
     val showPreparationHint: Boolean,
@@ -238,19 +241,21 @@ private fun DeckCard(
             val startEnabled = library.sessionActive || (!library.importing && library.readyToStudy > 0)
             DeckCardUi(
                 deckId = library.deck?.id,
-                name = library.deck?.name ?: "Deck",
-                total = library.total,
+                name = library.deck?.name ?: "Opening library…",
+                total = library.total.takeUnless { library.opening },
                 startEnabled = startEnabled,
                 startLabel = when {
+                    library.opening -> "Start session"
                     library.sessionActive && library.sessionPaused -> "Resume session"
                     library.sessionActive -> "Return to session"
                     library.importing -> "Importing deck…"
+                    library.checkingAudio -> "Checking audio…"
                     library.readyToStudy > 0 -> "Start session"
                     library.remaining > 0 -> "Waiting for audio"
                     else -> "Nothing due right now"
                 },
-                showPreparationHint = !startEnabled && !library.importing && library.remaining > 0,
-                nextRepeatAt = library.nextRepeatAt?.takeIf { !library.sessionActive && library.remaining == 0 },
+                showPreparationHint = !startEnabled && !library.importing && !library.checkingAudio && library.remaining > 0,
+                nextRepeatAt = library.nextRepeatAt?.takeIf { !library.sessionActive && !library.checkingAudio && library.remaining == 0 },
                 sessionResultAvailable = library.sessionResultAvailable
             )
         }
@@ -274,7 +279,11 @@ private fun DeckCard(
                     style = MaterialTheme.typography.headlineLarge
                 )
                 Text(
-                    if (card.total == 1) "1 card" else "${card.total} cards",
+                    when (card.total) {
+                        null -> "—"
+                        1 -> "1 card"
+                        else -> "${card.total} cards"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant
                 )
@@ -373,28 +382,29 @@ private fun DeckMark(modifier: Modifier = Modifier) {
 private fun DeckStats(libraryState: State<LibraryUi>) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val library = libraryState.value
+        val counts = library.takeUnless { it.opening || it.checkingAudio }
         if (maxWidth < 265.dp || LocalDensity.current.fontScale > 1.2f) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                StatValue("To review", library.due, library.preparedDue)
-                StatValue("New today", library.newAvailable, library.preparedNewAvailable)
-                StatValue("Audio ready", library.prepared, null)
+                StatValue("To review", counts?.due, counts?.preparedDue)
+                StatValue("New today", counts?.newAvailable, counts?.preparedNewAvailable)
+                StatValue("Audio ready", counts?.prepared, null)
             }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatValue("To review", library.due, library.preparedDue, Modifier.weight(1f))
-                StatValue("New today", library.newAvailable, library.preparedNewAvailable, Modifier.weight(1f))
-                StatValue("Audio ready", library.prepared, null, Modifier.weight(1f))
+                StatValue("To review", counts?.due, counts?.preparedDue, Modifier.weight(1f))
+                StatValue("New today", counts?.newAvailable, counts?.preparedNewAvailable, Modifier.weight(1f))
+                StatValue("Audio ready", counts?.prepared, null, Modifier.weight(1f))
             }
         }
     }
 }
 
 @Composable
-private fun StatValue(title: String, value: Int, ready: Int?, modifier: Modifier = Modifier) {
+private fun StatValue(title: String, value: Int?, ready: Int?, modifier: Modifier = Modifier) {
     Column(modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(value.toString(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Text(value?.toString() ?: "—", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
         Text(title, style = MaterialTheme.typography.labelMedium)
-        if (ready != null && ready < value) {
+        if (ready != null && value != null && ready < value) {
             Text("$ready ready", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -460,6 +470,7 @@ private fun VoiceLoading(message: String) {
 }
 
 private data class ImportCardUi(
+    val opening: Boolean,
     val hasDeck: Boolean,
     val sessionActive: Boolean,
     val importing: Boolean,
@@ -479,15 +490,16 @@ private fun ImportCard(
             val currentProgress = progress.value
             val importStatus = currentLibrary.importState?.status
             ImportCardUi(
+                opening = currentLibrary.opening,
                 hasDeck = currentLibrary.hasDeck,
                 sessionActive = currentLibrary.sessionActive,
                 importing = currentProgress.running,
-                compact = currentLibrary.hasDeck && !currentProgress.running && currentProgress.error == null &&
-                    importStatus != "RUNNING" && importStatus != "FAILED"
+                compact = currentLibrary.opening || (currentLibrary.hasDeck && !currentProgress.running &&
+                    currentProgress.error == null && importStatus != "RUNNING" && importStatus != "FAILED")
             )
         }
     }
-    val canImport = !card.importing && !card.sessionActive && !preparing
+    val canImport = !card.opening && !card.importing && !card.sessionActive && !preparing
     if (card.compact) {
         Column(
             modifier = Modifier

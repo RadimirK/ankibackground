@@ -5,7 +5,9 @@ import com.ankibackground.data.AppDatabase
 import com.ankibackground.data.CACHED_AUDIO_SIGNATURE
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.DeckEntity
+import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.ReviewEntity
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.withTimeout
@@ -138,6 +140,58 @@ class QueuePolicyTest {
         assertEquals(2L, next?.id)
         assertEquals(1, counts.preparedDue)
         assertEquals(2, counts.prepared)
+    }
+
+    @Test
+    fun validatedCountsReuseFileChecksAcrossVoiceChangesAndRefreshWhenCardAudioChanges() = runBlocking {
+        val cards = db.cardDao()
+        val oldVoice = "previous"
+        val oldLearning = card(3, due = now + minute, state = 1, audioSignature = oldVoice)
+        cards.insert(card(1, due = now, audioSignature = RECORDED_AUDIO_SIGNATURE))
+        cards.insert(card(2))
+        cards.insert(oldLearning)
+        cards.insert(card(4, due = now).copy(explanationAudioPath = "missing"))
+        cards.insert(card(5, audioSignature = null))
+        cards.insert(card(6, audioSignature = oldVoice).copy(suspended = true))
+        cards.insert(card(7).copy(deckId = 2))
+
+        val signatures = MutableStateFlow<String?>(CACHED_AUDIO_SIGNATURE)
+        val checks = AtomicInteger()
+        val updates = QueuePolicy.observeValidatedStudyCounts(cards, now, signatures, deckId = 1) {
+            checks.incrementAndGet()
+            it.explanationAudioPath != "missing"
+        }.produceIn(this)
+        try {
+            withTimeout(5_000) {
+                suspend fun assertCounts(voice: String?, prepared: Int, due: Int, new: Int) {
+                    signatures.value = voice
+                    val (emittedVoice, counts) = updates.receive()
+                    assertEquals(voice, emittedVoice)
+                    assertEquals(6, counts.total)
+                    assertEquals(prepared, counts.prepared)
+                    assertEquals(due, counts.preparedDue)
+                    assertEquals(new, counts.preparedNew)
+                }
+
+                assertCounts(CACHED_AUDIO_SIGNATURE, prepared = 4, due = 2, new = 1)
+                val initialChecks = checks.get()
+                assertEquals(5, initialChecks)
+                assertCounts(signature, prepared = 2, due = 1, new = 1)
+                assertCounts(oldVoice, prepared = 3, due = 2, new = 0)
+                assertCounts("unprepared", prepared = 1, due = 1, new = 0)
+                assertCounts(null, prepared = 1, due = 1, new = 0)
+                assertCounts(RECORDED_AUDIO_SIGNATURE, prepared = 1, due = 1, new = 0)
+                assertCounts(CACHED_AUDIO_SIGNATURE, prepared = 4, due = 2, new = 1)
+                assertEquals(initialChecks, checks.get())
+
+                cards.update(oldLearning.copy(explanationAudioPath = "missing"))
+                while (updates.receive().second.preparedDue != 1) { /* wait for candidate invalidation */ }
+                assertTrue(checks.get() > initialChecks)
+            }
+        } finally {
+            updates.cancel()
+        }
+        Unit
     }
 
     @Test

@@ -9,13 +9,12 @@ internal fun AudioAssetStore.hasRecordedQuestion(card: CardEntity): Boolean =
     exists(card.wordAudioPath) || (card.sourceLanguage == "ja" && exists(card.exampleAudioPath))
 
 internal fun AudioAssetStore.isCardAudioReady(card: CardEntity, signature: String?): Boolean {
-    val hasRecordedAnswer = exists(card.explanationAudioPath)
     if (card.audioSignature == RECORDED_AUDIO_SIGNATURE) {
-        return hasRecordedAnswer && hasRecordedQuestion(card)
+        return exists(card.explanationAudioPath) && hasRecordedQuestion(card)
     }
     if (signature == null || card.audioSignature == null) return false
     if (signature != CACHED_AUDIO_SIGNATURE && card.audioSignature != signature) return false
-    if (!hasRecordedAnswer) {
+    if (!exists(card.explanationAudioPath)) {
         val answers = JsonCodec.list(card.answerAudioPathsJson)
         if (answers.isEmpty() || answers.any { generated(it) == null }) return false
     }

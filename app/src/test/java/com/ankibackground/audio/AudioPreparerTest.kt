@@ -104,7 +104,7 @@ class AudioPreparerTest {
             withTimeout(10_000) {
                 val settings = SettingsRepository(context)
                 val store = AudioAssetStore(context)
-                val tts = TtsManager(context) { settings.current() }
+                val tts = TtsManager(context, Dispatchers.Unconfined) { settings.current() }
                 val english = Voice("test-en", Locale.US, 300, 300, false, emptySet())
                 ShadowTextToSpeech.addVoice(english)
                 val starting = async(start = CoroutineStart.UNDISPATCHED) { tts.ensureReady() }
@@ -171,7 +171,7 @@ class AudioPreparerTest {
             withTimeout(10_000) {
                 val settings = SettingsRepository(context)
                 val store = AudioAssetStore(context)
-                val tts = TtsManager(context) { settings.current() }
+                val tts = TtsManager(context, Dispatchers.Unconfined) { settings.current() }
                 val ready = startTts(tts)
                 val word = store.relative(File(store.mediaDir, "shared-word.mp3").apply { writeText("word") })
                 val first = db.cardDao().insert(card(1, word, "complete before interruption"))
@@ -225,7 +225,7 @@ class AudioPreparerTest {
             withTimeout(10_000) {
                 val settings = SettingsRepository(context)
                 val store = AudioAssetStore(context)
-                val tts = TtsManager(context) { settings.current() }
+                val tts = TtsManager(context, Dispatchers.Unconfined) { settings.current() }
                 startTts(tts)
                 val word = store.relative(File(store.mediaDir, "word.mp3").apply { writeText("word") })
                 val failure = db.cardDao().insert(card(1, word, "fail then retry"))
@@ -255,6 +255,49 @@ class AudioPreparerTest {
             restartedScope.cancel()
             db.close()
             Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun idleDeckRestoresProgressOnlyWhenItHasPersistedFailures() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            withTimeout(10_000) {
+                val settings = SettingsRepository(context)
+                val store = AudioAssetStore(context)
+                val tts = TtsManager(context) { settings.current() }
+                val recording = store.relative(File(store.mediaDir, "recording.mp3").apply { writeText("recording") })
+                val readyCard = card(1, recording, "answer").copy(
+                    deckId = 1,
+                    explanationAudioPath = recording,
+                    audioSignature = RECORDED_AUDIO_SIGNATURE
+                )
+                db.importDao().putDeck(DeckEntity(2, "Ready deck", 1, null, importedAt = 1))
+                db.importDao().putDeck(DeckEntity(1, "Deck with errors", 2, null, importedAt = 2))
+                db.cardDao().insert(readyCard)
+                db.cardDao().insert(
+                    card(2, recording, "failed answer").copy(deckId = 1, audioPreparationError = "Voice failed")
+                )
+                db.cardDao().insert(card(3, recording, "other answer").copy(
+                    deckId = 2,
+                    explanationAudioPath = recording,
+                    audioSignature = RECORDED_AUDIO_SIGNATURE
+                ))
+
+                val preparer = AudioPreparer(db, store, tts, settings, scope)
+                val withFailure = preparer.state.first { it.failed == 1 }
+                assertEquals(2, withFailure.total)
+                assertEquals(1, withFailure.done)
+                assertEquals(listOf("Wort 2: Voice failed"), withFailure.errors)
+
+                db.importDao().selectDeck(2, selectedAt = 3)
+                assertEquals(PrepProgress(), preparer.state.first { it.failed == 0 })
+            }
+        } finally {
+            scope.cancel()
+            db.close()
         }
     }
 

@@ -13,6 +13,8 @@ import com.ankibackground.srs.QueuePolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -126,9 +128,16 @@ class AudioPreparer(
                 PrepStatus.FINISHED.name -> PrepStatus.FINISHED
                 else -> PrepStatus.IDLE
             }
-            val cards = db.cardDao().allForDeck(deckId)
-            val signature = tts.studyAudioSignature(tts.state.value, settings.current()) ?: CACHED_AUDIO_SIGNATURE
-            summarize(cards, signature).copy(
+            val cards = db.cardDao()
+            // Library already verifies audio readiness. Restore detailed progress only for
+            // paused work or persisted failures, where the preparation controls show it.
+            val summary = if (status == PrepStatus.PAUSED || cards.hasAudioPreparationFailures(deckId)) {
+                val signature = tts.studyAudioSignature(tts.state.value, settings.current()) ?: CACHED_AUDIO_SIGNATURE
+                summarize(cards.allForDeck(deckId), signature)
+            } else {
+                PrepProgress()
+            }
+            summary.copy(
                 status = status,
                 message = if (run?.status == PrepStatus.RUNNING.name) INTERRUPTION_MESSAGE else run?.message,
                 retryFailedOnly = run?.retryFailedOnly == true
@@ -260,11 +269,18 @@ class AudioPreparer(
         )
     }
 
-    private fun summarize(cards: List<CardEntity>, signature: String?): PrepProgress {
-        val errors = cards.mapNotNull { card -> card.audioPreparationError?.let(card::errorLine) }
+    private suspend fun summarize(cards: List<CardEntity>, signature: String?): PrepProgress {
+        val context = currentCoroutineContext()
+        val errors = mutableListOf<String>()
+        var done = 0
+        for (card in cards) {
+            context.ensureActive()
+            card.audioPreparationError?.let { errors.add(card.errorLine(it)) }
+            if (isPrepared(card, signature)) done++
+        }
         return PrepProgress(
             total = cards.size,
-            done = cards.count { isPrepared(it, signature) },
+            done = done,
             failed = errors.size,
             errors = errors
         )

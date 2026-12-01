@@ -102,7 +102,9 @@ class TtsManagerTest {
 
     private fun withTts(test: suspend TestScope.(TtsManager) -> Unit) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val manager = TtsManager(RuntimeEnvironment.getApplication()) { AppSettings() }
+        val manager = TtsManager(RuntimeEnvironment.getApplication(), StandardTestDispatcher(testScheduler)) {
+            AppSettings()
+        }
         try {
             test(manager)
         } finally {

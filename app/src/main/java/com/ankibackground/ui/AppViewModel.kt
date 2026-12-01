@@ -12,6 +12,7 @@ import com.ankibackground.audio.PlaybackOrder
 import com.ankibackground.audio.TtsState
 import com.ankibackground.audio.isCardAudioReady
 import com.ankibackground.data.AppSettings
+import com.ankibackground.data.CACHED_AUDIO_SIGNATURE
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.LibraryClockBoundary
 import com.ankibackground.data.ImportStateEntity
@@ -46,6 +47,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -69,25 +72,27 @@ data class LibraryUi(
     val importing: Boolean = false,
     val tts: TtsState = TtsState.Initializing,
     val sessionResultAvailable: Boolean = false,
-    val nextRepeatAt: Long? = null
+    val nextRepeatAt: Long? = null,
+    val opening: Boolean = false,
+    val checkingAudio: Boolean = false
 ) {
     val hasDeck: Boolean get() = deck != null && total > 0
     val remaining: Int get() = due + newAvailable
     val readyToStudy: Int get() = preparedDue + preparedNewAvailable
 }
 
-private data class LibraryBase(
-    val deck: DeckEntity?,
+private data class LibraryCounts(
+    val deckId: Long,
+    val learnAheadMinutes: Int,
     val counts: StudyCounts,
     val audioSignature: String?,
-    val settings: AppSettings,
     val nextRepeatAt: Long?
 )
 
 private data class LibraryRefreshKey(
     val zone: ZoneId,
     val studyDay: LocalDate,
-    val boundary: LibraryClockBoundary?,
+    val boundary: LibraryClockBoundary,
     val audioDirectoryTimes: List<Long>
 )
 
@@ -102,21 +107,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val graph = (application as App).graph
     private val context: Context = application.applicationContext
 
+    val decks = graph.importDao().observeDecks()
+        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), replay = 1)
+    private val activeDeck = decks.map { it.firstOrNull() }.distinctUntilChanged()
     private val signatureFlow = combine(graph.tts.state, graph.settings.settings) { tts, settings ->
         graph.tts.studyAudioSignature(tts, settings)
     }.distinctUntilChanged()
-    private val baseFlow = combine(signatureFlow, graph.importDao().observeDeck()) { signature, deck ->
-        signature to deck
-    }.flatMapLatest { (signature, deck) ->
+    private val countsFlow = activeDeck.map { deck ->
+        deck?.let { it.id to it.learnAheadMinutes }
+    }.distinctUntilChanged().flatMapLatest { selection ->
+        if (selection == null) return@flatMapLatest flowOf(null)
+        val (deckId, ahead) = selection
         val cards = graph.cardDao()
-        val ahead = deck?.learnAheadMinutes ?: 20
         val clock = flow {
             while (currentCoroutineContext().isActive) {
                 val now = System.currentTimeMillis()
                 val zone = ZoneId.systemDefault()
-                val boundary = deck?.let {
-                    cards.libraryClockBoundary(it.id, now, now + ahead.coerceIn(0, 1440) * 60_000L)
-                }
+                val boundary = cards.libraryClockBoundary(deckId, now, now + ahead.coerceIn(0, 1440) * 60_000L)
                 val key = LibraryRefreshKey(zone, StudyDay.date(now, zone), boundary, graph.store.directoryModificationTimes())
                 emit(now to key)
                 delay(30_000)
@@ -126,14 +133,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // when scheduling eligibility or the contents of the audio directories have changed.
         clock.distinctUntilChangedBy { it.second }.flatMapLatest { (now, _) ->
             combine(
-                QueuePolicy.observeStudyCounts(cards, now, signature, deck?.id, ahead) {
-                    graph.store.isCardAudioReady(it, signature)
+                QueuePolicy.observeValidatedStudyCounts(cards, now, signatureFlow, deckId, ahead) {
+                    graph.store.isCardAudioReady(it, CACHED_AUDIO_SIGNATURE)
                 },
-                deck?.let { cards.observeNextRepeat(it.id, now) } ?: flowOf(null),
-                graph.settings.settings
-            ) { counts, nextRepeatAt, settings -> LibraryBase(deck, counts, signature, settings, nextRepeatAt) }
+                cards.observeNextRepeat(deckId, now)
+            ) { (signature, counts), nextRepeatAt -> LibraryCounts(deckId, ahead, counts, signature, nextRepeatAt) }
         }
-    }
+    }.onStart { emit(null) }
     private val extraFlow = combine(
         graph.sessionDao().observe(),
         graph.importDao().observe(),
@@ -141,21 +147,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         graph.tts.state
     ) { session, importState, importing, tts -> LibraryExtra(session, importState, importing, tts) }
 
-    val library: StateFlow<LibraryUi> = combine(baseFlow, extraFlow) { base, extra ->
-        val dailyNewLimit = base.deck?.dailyNewLimit ?: base.settings.dailyNewLimit
-        val allowedNew = QueuePolicy.remainingNew(dailyNewLimit, base.counts.introducedToday)
-        val signature = graph.tts.studyAudioSignature(extra.tts, base.settings)
-        val currentAudioCounts = base.counts.takeIf { signature == base.audioSignature }
+    val library: StateFlow<LibraryUi> = combine(activeDeck, countsFlow, extraFlow, graph.settings.settings) {
+        deck, result, extra, settings ->
+        val current = result?.takeIf { it.deckId == deck?.id && it.learnAheadMinutes == deck.learnAheadMinutes }
+        val counts = current?.counts
+        val dailyNewLimit = deck?.dailyNewLimit ?: settings.dailyNewLimit
+        val allowedNew = QueuePolicy.remainingNew(dailyNewLimit, counts?.introducedToday ?: 0)
+        val signature = graph.tts.studyAudioSignature(extra.tts, settings)
+        val currentAudioCounts = current?.takeIf { it.audioSignature == signature }?.counts
         val prepared = currentAudioCounts?.prepared ?: 0
         LibraryUi(
-            deck = base.deck,
-            total = base.counts.total,
-            due = base.counts.due,
+            deck = deck,
+            total = counts?.total ?: deck?.cardCount ?: 0,
+            due = counts?.due ?: 0,
             prepared = prepared,
-            newAvailable = minOf(base.counts.newCards, allowedNew),
+            newAvailable = minOf(counts?.newCards ?: 0, allowedNew),
             preparedDue = currentAudioCounts?.preparedDue ?: 0,
             preparedNewAvailable = minOf(currentAudioCounts?.preparedNew ?: 0, allowedNew),
-            audioReady = base.counts.total > 0 && prepared == base.counts.total,
+            audioReady = currentAudioCounts != null && prepared > 0 && prepared == currentAudioCounts.total,
             sessionActive = extra.session?.active == true,
             sessionPaused = extra.session?.paused == true,
             importState = extra.importState,
@@ -164,9 +173,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             sessionResultAvailable = extra.session?.let {
                 !it.active && it.finishedAt != null && it.undoPresentationId != null
             } == true && !extra.importing,
-            nextRepeatAt = base.nextRepeatAt
+            nextRepeatAt = current?.nextRepeatAt,
+            checkingAudio = deck != null && currentAudioCounts == null
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUi())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUi(opening = true))
 
     val session: StateFlow<SessionSnapshot> = graph.engine.state
     val settings: StateFlow<AppSettings> = graph.settings.settings.stateIn(
@@ -175,7 +185,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         AppSettings()
     )
     val importProgress = graph.importer.state
-    val decks = graph.importDao().observeDecks()
     val prepProgress = graph.preparer.state
     private val _audioStorage = MutableStateFlow(AudioStorageUi())
     internal val audioStorage = _audioStorage.asStateFlow()

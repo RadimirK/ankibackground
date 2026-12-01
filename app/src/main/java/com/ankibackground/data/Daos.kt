@@ -60,6 +60,9 @@ interface CardDao {
     @Query("SELECT * FROM cards WHERE deckId = :deckId ORDER BY sortIndex, id")
     suspend fun allForDeck(deckId: Long): List<CardEntity>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM cards WHERE deckId = :deckId AND audioPreparationError IS NOT NULL)")
+    suspend fun hasAudioPreparationFailures(deckId: Long): Boolean
+
     @Query(
         "SELECT *, $DUE_NOW AS dueNow, $LEARN_AHEAD AS learnAhead " +
             "FROM cards WHERE deckId = :deckId ORDER BY sortIndex, id"

@@ -9,6 +9,7 @@ import com.ankibackground.data.AppSettings
 import com.ankibackground.data.CACHED_AUDIO_SIGNATURE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,10 +47,14 @@ sealed interface TtsState {
  * Thin wrapper around Android TextToSpeech. Only locally installed voices are used so that a
  * prepared deck keeps working in airplane mode.
  */
-class TtsManager(
+class TtsManager internal constructor(
     context: Context,
+    private val engineDispatcher: CoroutineDispatcher,
     private val settingsProvider: suspend () -> AppSettings
 ) {
+    constructor(context: Context, settingsProvider: suspend () -> AppSettings) :
+        this(context, Dispatchers.IO, settingsProvider)
+
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
     private val _state = MutableStateFlow<TtsState>(TtsState.Initializing)
@@ -102,18 +107,23 @@ class TtsManager(
     }
 
     /** A new connection picks up Android's current engine and its newly installed voice data. */
-    private suspend fun reconnectLocked() = withContext(Dispatchers.Main.immediate) {
-        tts?.shutdown()
-        tts = null
-        val deferred = CompletableDeferred<Int>()
-        val engine = try {
-            TextToSpeech(appContext) { status -> deferred.complete(status) }
-        } catch (_: RuntimeException) {
-            _state.value = TtsState.Error(ENGINE_START_ERROR)
-            return@withContext
-        }
-
+    private suspend fun reconnectLocked() = withContext(engineDispatcher) {
+        var created: TextToSpeech? = null
         try {
+            tts?.shutdown()
+            tts = null
+            val deferred = CompletableDeferred<Int>()
+            val engine = try {
+                // Keep construction ordered with Android's main-thread service connection callback.
+                withContext(Dispatchers.Main.immediate) {
+                    TextToSpeech(appContext) { status -> deferred.complete(status) }.also { created = it }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: RuntimeException) {
+                _state.value = TtsState.Error(ENGINE_START_ERROR)
+                return@withContext
+            }
             val status = withTimeoutOrNull(INIT_TIMEOUT_MS) { deferred.await() }
             val checked = when (status) {
                 TextToSpeech.SUCCESS -> readVoiceState(engine)
@@ -129,7 +139,7 @@ class TtsManager(
             _state.value = TtsState.Initializing
             throw cancelled
         } finally {
-            if (tts !== engine) engine.shutdown()
+            if (tts !== created) created?.shutdown()
         }
     }
 
@@ -204,7 +214,7 @@ class TtsManager(
             )
             output.parentFile?.mkdirs()
 
-            withContext(Dispatchers.Main.immediate) {
+            withContext(engineDispatcher) {
                 val engine = tts ?: return@withContext Result.failure(
                     IllegalStateException("Text-to-speech engine is unavailable")
                 )
@@ -273,7 +283,7 @@ class TtsManager(
     ): File = store.ttsFile(cacheKey(text, language, voiceName, rate))
 
     suspend fun shutdown() = engineMutex.withLock {
-        withContext(Dispatchers.Main.immediate) {
+        withContext(engineDispatcher) {
             tts?.shutdown()
             tts = null
             _state.value = TtsState.Initializing

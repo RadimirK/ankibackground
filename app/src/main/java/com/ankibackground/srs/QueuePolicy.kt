@@ -1,16 +1,21 @@
 package com.ankibackground.srs
 
+import com.ankibackground.data.AudioStudyCandidate
+import com.ankibackground.data.CACHED_AUDIO_SIGNATURE
 import com.ankibackground.data.CardDao
 import com.ankibackground.data.CardEntity
 import com.ankibackground.data.CardStudyState
 import com.ankibackground.data.DeckEntity
 import com.ankibackground.data.QueueOrder
+import com.ankibackground.data.RECORDED_AUDIO_SIGNATURE
 import com.ankibackground.data.StudyCounts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import java.time.ZoneId
 
 object QueuePolicy {
@@ -142,27 +147,71 @@ object QueuePolicy {
             now, day.key, day.start, day.nextStart, day.learnAheadLimit, audioSignature, deckId
         )
         if (usableAudio == null) return counts
-        val candidates = cards.observeAudioCandidates(
+        val readiness = cards.observeAudioCandidates(
             deckId, now, day.start, day.nextStart, day.learnAheadLimit, audioSignature
-        )
-        val readiness = candidates.map { eligible ->
-            var ready = 0
-            var due = 0
-            var new = 0
-            for (candidate in eligible) {
-                if (!usableAudio(candidate.card)) continue
-                ready++
-                if (candidate.dueNow || candidate.learnAhead) due++
-                if (candidate.card.isNew && !candidate.card.suspended) new++
-            }
-            AudioCounts(ready, due, new)
-        }.flowOn(Dispatchers.IO)
+        ).validateAudio(usableAudio)
         return combine(counts, readiness) { totals, audio ->
-            totals.copy(prepared = audio.ready, preparedDue = audio.due, preparedNew = audio.new)
+            audio.total.applyTo(totals)
         }
     }
 
-    private data class AudioCounts(val ready: Int, val due: Int, val new: Int)
+    /** Validate cached candidates independently of voice selection, including while TTS initializes. */
+    fun observeValidatedStudyCounts(
+        cards: CardDao,
+        now: Long,
+        audioSignature: Flow<String?>,
+        deckId: Long? = null,
+        learnAheadMinutes: Int = 20,
+        usableCachedAudio: (CardEntity) -> Boolean
+    ): Flow<Pair<String?, StudyCounts>> {
+        val day = StudyWindow(now, learnAheadMinutes)
+        val counts = cards.observeStudyCounts(
+            now, day.key, day.start, day.nextStart, day.learnAheadLimit, null, deckId
+        )
+        val readiness = cards.observeAudioCandidates(
+            deckId, now, day.start, day.nextStart, day.learnAheadLimit, CACHED_AUDIO_SIGNATURE
+        ).validateAudio(usableCachedAudio)
+        return combine(counts, readiness, audioSignature) { totals, audio, signature ->
+            signature to audio.forSignature(signature).applyTo(totals)
+        }
+    }
+
+    private fun Flow<List<AudioStudyCandidate>>.validateAudio(
+        usableAudio: (CardEntity) -> Boolean
+    ): Flow<AudioReadiness> = map { candidates ->
+        val context = currentCoroutineContext()
+        val total = AudioCounts()
+        val bySignature = mutableMapOf<String, AudioCounts>()
+        for (candidate in candidates) {
+            context.ensureActive()
+            val signature = candidate.card.audioSignature ?: continue
+            if (!usableAudio(candidate.card)) continue
+            total.include(candidate)
+            bySignature.getOrPut(signature) { AudioCounts() }.include(candidate)
+        }
+        AudioReadiness(total, bySignature)
+    }.flowOn(Dispatchers.IO)
+
+    private class AudioReadiness(val total: AudioCounts, private val bySignature: Map<String, AudioCounts>) {
+        fun forSignature(signature: String?): AudioCounts {
+            if (signature == CACHED_AUDIO_SIGNATURE) return total
+            val recorded = bySignature[RECORDED_AUDIO_SIGNATURE] ?: AudioCounts()
+            if (signature == null || signature == RECORDED_AUDIO_SIGNATURE) return recorded
+            return bySignature[signature]?.let { recorded + it } ?: recorded
+        }
+    }
+
+    private class AudioCounts(var ready: Int = 0, var due: Int = 0, var new: Int = 0) {
+        fun include(candidate: AudioStudyCandidate) {
+            ready++
+            if (candidate.dueNow || candidate.learnAhead) due++
+            if (candidate.card.isNew && !candidate.card.suspended) new++
+        }
+
+        operator fun plus(other: AudioCounts) = AudioCounts(ready + other.ready, due + other.due, new + other.new)
+
+        fun applyTo(totals: StudyCounts) = totals.copy(prepared = ready, preparedDue = due, preparedNew = new)
+    }
 
     fun remainingNew(dailyNewLimit: Int, introducedToday: Int): Int =
         (dailyNewLimit - introducedToday).coerceAtLeast(0)
